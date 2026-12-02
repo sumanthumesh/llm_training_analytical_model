@@ -1495,16 +1495,25 @@ def matmul_to_json(matmul:MatMul) -> Dict:
         "tensor_size_numeric": matmul.tensor_size_numeric,
     }
 
+#Point-to-point subtypes, whose comm_group is [sender, receiver] -- collectives.py
+#routes them from comm_group[0] to comm_group[1], so their order must survive
+#into the trace.
+POINT_TO_POINT_SUBTYPES = ("SEND", "RECV", "SEND_RECV")
+
 def write_trace_to_json(nodes:List[Node], filepath:str, compressed:bool=True, axis_order:Tuple[str,...]=None) -> None:
     #Ignoring comm group deduplication (CommGroupTracker) for now — comm_group is written
     #as the literal list of involved NPU ids per node, for visual inspection.
+    #Collective comm_groups are written sorted (that sorted order is the ring
+    #order collectives.py walks). Point-to-point ones keep their [sender,
+    #receiver] order: sorting them used to turn every backward pipeline
+    #transfer (stage i -> i-1, i.e. higher NPU id -> lower) into a forward one.
     trace = [
         {
             "id": node.id,
             "type": node.type,
             "subtype": node.subtype,
             "name": node.name,
-            "comm_group": [int(npu_id) for npu_id in sorted(node.comm_group)],
+            "comm_group": [int(npu_id) for npu_id in (node.comm_group if node.subtype in POINT_TO_POINT_SUBTYPES else sorted(node.comm_group))],
             "size": int(node.size),
             "deps": node.deps,
             "comps": [[matmul_to_json(matmul) for matmul in stage] for stage in node.comps],

@@ -200,8 +200,24 @@ def generate_opt_edgelist(
     def outer_switch(axis: str, domain: int) -> str:
         return f"s{axis_block_start[axis] + domain}"
 
+    def ring_link_pairs(axis: str, ring: List[int]) -> List[Tuple[int, int]]:
+        #Consecutive (domain, next_domain) pairs around the ring, closing from
+        #the last domain back to the first. DP/CP rings are one-way (a ring
+        #collective only ever sends to the next rank). PP rings are emitted
+        #as two-way links instead: pipeline transfers go stage i -> i+1 in
+        #forward and stage i -> i-1 in backward, and on a one-way ring every
+        #backward transfer would have to go the long way round (pp-1 hops).
+        #A two-member ring's closing pair is the same pair reversed, which a
+        #two-way link already covers, so it's emitted once.
+        if axis == "pp" and len(ring) == 2:
+            return [(ring[0], ring[1])]
+        return [(domain, ring[(i + 1) % len(ring)]) for i, domain in enumerate(ring)]
+
+    ring_link_direction = {"dp": "uni", "cp": "uni", "pp": "bi"}
+
     #If there is a ring of size N, then there will be N links in that ring
-    ring_links = sum(len(ring) for ring in dp_rings + cp_rings + pp_rings)
+    #(one two-way link for a two-member PP ring, see ring_link_pairs)
+    ring_links = sum(len(ring_link_pairs(axis, ring)) for axis, rings in (("dp", dp_rings), ("cp", cp_rings), ("pp", pp_rings)) for ring in rings)
     #We will have one on-interposer switch per interposer and upto three outer-dim switches: one for DP,CP and PP
     num_switches = (1 + len(active_axes)) * num_domains
     #Each on-interposer switch connects to upto three outer-dim switches, one for each ring
@@ -273,11 +289,9 @@ def generate_opt_edgelist(
         # print(f"Generating links for {axis} ring(s) (outer bandwidth ratio {axis_ratio[axis]})")
         for ring in axis_rings[axis]:
             # print(f"  Generating links for ring {ring}")
-            for i, domain in enumerate(ring):
-                # print(f"    Generating link for domain {domain}")
-                next_domain = ring[(i + 1) % len(ring)]
+            for domain, next_domain in ring_link_pairs(axis, ring):
                 lines.append(
-                    f"link {outer_switch(axis, domain)} {outer_switch(axis, next_domain)} direction uni "
+                    f"link {outer_switch(axis, domain)} {outer_switch(axis, next_domain)} direction {ring_link_direction[axis]} "
                     f"speed_Gbps {outer_bandwidth_gbps*axis_ratio[axis]} latency_ns {outer_latency_ns} axis_id {axis_id[axis]}"
                 )
         lines.append("\n")
