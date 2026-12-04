@@ -1911,6 +1911,14 @@ if __name__ == '__main__':
     )
     parser.add_argument("-m","--mem-only",action="store_true",help="Use this flag if you just want to know estimated memory footprint only and aren't interested in trace generation")
     parser.add_argument("-c","--coll-only",action="store_true",help="Use this flag if you just want to know the different collectives and their sizes and counts only and aren't interested in trace generation")
+    parser.add_argument(
+        "--lint-check",
+        action="store_true",
+        help="After writing the trace, load it back and run lint_trace.py's checks on it (valid DAG, single root, "
+             "same-rank COMP ordering, using the fast ordering check); exit with status 1 if any fail. The trace file "
+             "is kept either way, for inspection: run lint_trace.py --trace <file> --exhaustive on it to list every "
+             "unordered pair. Ignored with --mem-only/--coll-only, which write no trace."
+    )
 
     #I'm fixing the ordering for sharding axes based on how deep inside the model they are located
     #dp replicates entire model
@@ -1973,23 +1981,60 @@ if __name__ == '__main__':
 
     # write_trace_to_json(list(all_nodes_single_layer_single_microbatch.values()), "trace_single_layer.json")
 
+    #Wall time of each phase, for the summary printed at the very end.
+    step_times = {}
     if not args.mem_only and not args.coll_only:
         gen_start_time = time.time()
         construct_1f1b_schedule(NUM_MICROBATCHES)
         assert not _STEP_START_GATHERS, f"{len(_STEP_START_GATHERS)} stage-start fsdp gathers were never attached to the step's root"
         gen_end_time = time.time()
+        step_times["trace generation"] = gen_end_time - gen_start_time
         print(f"Generated trace in {gen_end_time - gen_start_time:.2f}s")
 
         output_path = args.output if compress.is_compressed(args.output) else args.output + compress.COMPRESSED_SUFFIX
         wr_start_time = time.time()
         write_trace_to_json(list(Node._all_nodes.values()), output_path)
         wr_end_time = time.time()
+        step_times["trace writing"] = wr_end_time - wr_start_time
         print(f"Wrote trace to {output_path} in {wr_end_time - wr_start_time:.2f}s")
 
     report_memory_footprint()
     report_collectives_from_formulas()
 
     print((per_layer_weight_sizes()*tp*(L-2)+2*V*D).subs(SUBSTITUTE_VALUES))
+
+    if args.lint_check:
+        if args.mem_only or args.coll_only:
+            print("\n--lint-check ignored: --mem-only/--coll-only write no trace to check.")
+        else:
+            #Imported here so plain trace generation doesn't depend on the
+            #analytical package.
+            from analytical.trace_io import load_trace
+            from tracegen.lint_trace import run_checks
+            print(f"\nLint-checking {output_path} ...")
+            lint_start_time = time.time()
+            lint_graph = load_trace(output_path)
+            lint_loaded_time = time.time()
+            lint_issues = run_checks(lint_graph)
+            lint_end_time = time.time()
+            step_times["lint check"] = lint_end_time - lint_start_time
+            step_times["  loading the trace back"] = lint_loaded_time - lint_start_time
+            step_times["  running the checks"] = lint_end_time - lint_loaded_time
+            print(f"Lint check took {lint_end_time - lint_start_time:.2f}s")
+
+    if step_times:
+        print("\nTiming summary:")
+        for step, seconds in step_times.items():
+            print(f"  {step:<26s} {seconds:9.2f}s")
+        if not args.lint_check:
+            print(f"  {'lint check':<26s}   skipped (pass --lint-check to run it)")
+
+    if args.lint_check and not (args.mem_only or args.coll_only):
+        if lint_issues:
+            print(f"LINT CHECK FAILED: {lint_issues} issue(s) in {output_path} (the trace was kept for inspection; "
+                  f"lint_trace.py --trace {output_path} --exhaustive lists every unordered pair).", file=sys.stderr)
+            sys.exit(1)
+        print("Lint check passed.")
     # per_layer_hand_caclulated = 2*D*H_k*D_h+D*H_q*D_h+D*D+3*D*D_ff
     # print(per_layer_hand_caclulated.subs(SUBSTITUTE_VALUES))
     # print(per_layer_hand_caclulated)

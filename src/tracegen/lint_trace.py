@@ -110,20 +110,83 @@ def check_same_rank_ordering(graph: nx.DiGraph) -> list[str]:
     return violations
 
 
+def check_same_rank_ordering_fast(graph: nx.DiGraph) -> list[str]:
+    """Same pass/fail verdict as check_same_rank_ordering, in a small
+    fraction of the time and memory, so it can run on full-scale traces.
+
+    A stage's COMP nodes are all pairwise ordered exactly when, listed in a
+    topological order of the DAG, each one reaches the next: reachability
+    is transitive, so a chain of consecutive paths orders every pair, and
+    conversely a pair with no path either way leaves at least one
+    consecutive gap. So this needs one reachability search per consecutive
+    pair (u, v), and that search can skip every node placed after v in the
+    topological order, since no such node lies on a path into v. That keeps
+    each search to roughly the part of the graph between u and v, instead of
+    a full ancestor set per COMP node.
+
+    Each reported pair (u, v) has no path either way: u comes first in a
+    topological order, so v can't reach u. The reported pairs are therefore
+    a subset of what check_same_rank_ordering lists, and empty exactly when
+    that list is: one missing dependency that leaves a node unordered
+    against many others shows up here as the gaps around it, not as every
+    pair. Use check_same_rank_ordering (lint_trace.py --exhaustive) on a
+    failing trace to list every unordered pair.
+    """
+    node_stage = infer_pipeline_stages(graph)
+    if not node_stage:
+        return []
+    position = {n: i for i, n in enumerate(nx.topological_sort(graph))}
+    by_stage: dict[int, list[int]] = defaultdict(list)
+    for n, stage in node_stage.items():
+        by_stage[stage].append(n)
+
+    succ = graph.succ
+    violations = []
+    for stage, nodes in sorted(by_stage.items()):
+        nodes.sort(key=position.__getitem__)
+        for u, v in zip(nodes, nodes[1:]):
+            limit = position[v]
+            seen = {u}
+            stack = [u]
+            found = False
+            while stack and not found:
+                for w in succ[stack.pop()]:
+                    if w == v:
+                        found = True
+                        break
+                    if w not in seen and position[w] < limit:
+                        seen.add(w)
+                        stack.append(w)
+            if not found:
+                violations.append(
+                    f"stage {stage}: '{graph.nodes[u]['name']}' (id={u}) and "
+                    f"'{graph.nodes[v]['name']}' (id={v}) have no path either way -- "
+                    f"the simulator would let them run concurrently despite being the same rank"
+                )
+    return violations
+
+
 CHECKS = [
     ("single_root", check_single_root),
-    ("same_rank_ordering", check_same_rank_ordering),
+    ("same_rank_ordering", check_same_rank_ordering_fast),
 ]
+# Swapped in for the fast ordering check by run_checks(exhaustive=True) /
+# --exhaustive: lists every unordered pair, but is only practical on small
+# traces (a full ancestor set per COMP node).
+EXHAUSTIVE_ORDERING_CHECK = ("same_rank_ordering (exhaustive)", check_same_rank_ordering)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Static correctness checks for a trace.json.")
-    parser.add_argument("--trace", type=str, required=True, help="Path to the trace.json file.")
-    args = parser.parse_args()
+def run_checks(graph: nx.DiGraph, exhaustive: bool = False) -> int:
+    """Runs check_dag_valid and then every check in CHECKS, printing one
+    status line per check plus each issue it found, and returns the total
+    number of issues. Shared by this script's CLI and trace_generator.py's
+    --lint-check, so both apply exactly the same checks.
 
-    graph = load_trace(args.trace)
-    print(f"Loaded {graph.number_of_nodes()} nodes, {graph.number_of_edges()} edges from {args.trace}\n")
-
+    exhaustive=True swaps the fast same-rank-ordering check for the
+    exhaustive one, which lists every unordered pair instead of only the
+    gaps between consecutive COMP nodes. Same pass/fail verdict either way.
+    """
+    checks = [EXHAUSTIVE_ORDERING_CHECK if name == "same_rank_ordering" else (name, fn) for name, fn in CHECKS] if exhaustive else CHECKS
     total_violations = 0
 
     dag_violations = check_dag_valid(graph)
@@ -135,12 +198,32 @@ def main():
     if dag_violations:
         print("\nSkipping remaining checks -- they assume a valid DAG.")
     else:
-        for check_name, check_fn in CHECKS:
+        for check_name, check_fn in checks:
             violations = check_fn(graph)
             print(f"[{check_name}] {'OK' if not violations else f'{len(violations)} issue(s)'}")
             for v in violations:
                 print(f"  - {v}")
             total_violations += len(violations)
+            if violations and check_fn is check_same_rank_ordering_fast:
+                print("  (these are the gaps between consecutive COMP nodes; lint_trace.py --exhaustive lists every "
+                      "unordered pair, but is slow on large traces)")
+    return total_violations
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Static correctness checks for a trace.json.")
+    parser.add_argument("--trace", type=str, required=True, help="Path to the trace.json file.")
+    parser.add_argument("--exhaustive", action="store_true",
+                        help="Use the exhaustive same-rank-ordering check, which lists every unordered pair of same-stage "
+                             "COMP nodes, instead of the default fast check, which reports only the gaps between consecutive "
+                             "ones (same pass/fail verdict). The exhaustive check keeps a full ancestor set per COMP node, so it "
+                             "is only practical on small traces; use it to debug a trace that fails.")
+    args = parser.parse_args()
+
+    graph = load_trace(args.trace)
+    print(f"Loaded {graph.number_of_nodes()} nodes, {graph.number_of_edges()} edges from {args.trace}\n")
+
+    total_violations = run_checks(graph, exhaustive=args.exhaustive)
 
     print()
     if total_violations:
