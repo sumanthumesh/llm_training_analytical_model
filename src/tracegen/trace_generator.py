@@ -83,6 +83,13 @@ REUSE_FWD_FSDP = False
 #    first layer's gather moves to step start; later layers keep the
 #    one-layer-ahead prefetch.
 FSDP_PREFETCH = "stage"
+#"stage" gathers that wait for nothing but the start of the step. They are
+#parked here when created and hung off the step's single root -- mb0's
+#stage-0 pre_pipeline_sync, a zero-duration SYNC at t=0 -- as soon as that
+#node exists (see forward_pipeline_stage), so the trace keeps exactly one
+#root (lint_trace.check_single_root) without changing any timing.
+_STEP_START_GATHERS:List["Node"] = []
+STEP_START_NODE_ID = None
 #Whether activations are recomputed in the backward pass (dropped after
 #forward, regenerated via single_layer_recompute right before backward
 #needs them -- the standard "activation checkpointing" memory/compute
@@ -437,6 +444,8 @@ def single_layer_forward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None,p
                 degree=DP
             )
             fsdp_all_gather_nodes.append(all_gather)
+        if not gather_deps:
+            _STEP_START_GATHERS.extend(fsdp_all_gather_nodes)
         if FSDP_PREFETCH == "stage" and REUSE_FWD_FSDP:
             #One barrier per layer (rather than every next-layer gather
             #depending on every gather here) keeps the stage's gathers in
@@ -1176,6 +1185,16 @@ def forward_pipeline_stage(layer_ids,pipeline_stage_id,microbatch_id):
 
     #Connect first layers pre_layer_sync to pre_pipeline_sync
     layers[0][0].deps.append(pre_pipeline_sync_node.id)
+
+    #mb0's stage-0 pre_pipeline_sync is the step's single root; any "stage"
+    #prefetch gathers created so far (this stage's included) start from it.
+    global STEP_START_NODE_ID
+    if microbatch_id == 0 and pipeline_stage_id == 0:
+        STEP_START_NODE_ID = pre_pipeline_sync_node.id
+    if STEP_START_NODE_ID is not None:
+        for gather in _STEP_START_GATHERS:
+            gather.deps.append(STEP_START_NODE_ID)
+        _STEP_START_GATHERS.clear()
 
     #Wire the layers together by connecting this layers pre_layer_sync to previous layers post_layer_sync
     #For example, connect layer 14's pre_layer_sync to layer 15's post_layer_sync
@@ -1957,6 +1976,7 @@ if __name__ == '__main__':
     if not args.mem_only and not args.coll_only:
         gen_start_time = time.time()
         construct_1f1b_schedule(NUM_MICROBATCHES)
+        assert not _STEP_START_GATHERS, f"{len(_STEP_START_GATHERS)} stage-start fsdp gathers were never attached to the step's root"
         gen_end_time = time.time()
         print(f"Generated trace in {gen_end_time - gen_start_time:.2f}s")
 
