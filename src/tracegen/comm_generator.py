@@ -50,7 +50,7 @@ def main():
     parser.add_argument("--axis","-a",type=str,choices=["dp","cp","pp","tp"],help="Axis of the communication node to generate")
     parser.add_argument("--size","-s",type=float,help="Size of the communication in GB")
     parser.add_argument("--output","-o",type=str,help="Output file path to save the generated communication node")
-    parser.add_argument("--compressed",action="store_true",help="Write a plain .json trace instead of zstd-compressed .json.zst")
+    parser.add_argument("--compressed",action="store_true",help="Write a compressed .json.zst trace instead of plain .json")
     parser.add_argument("--single",action="store_true",help="Emit only rank 0's comm group instead of one per group across the whole topology.")
     args = parser.parse_args()
 

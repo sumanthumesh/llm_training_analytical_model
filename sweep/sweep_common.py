@@ -453,7 +453,7 @@ def add_shard_args(parser) -> None:
     -- interleaved rather than contiguous blocks, so neighbouring (similarly
     expensive) configs land on different shards and the load evens out."""
     parser.add_argument("--num-shards", type=int, default=1, help="Split the config list into this many shards (default: 1 = no sharding).")
-    parser.add_argument("--shard-index", type=int, default=0, help="Which shard (0-based) this process runs. Merge shard CSVs afterwards with merge_shards.py.")
+    parser.add_argument("--shard-index", type=int, default=0, help="Which shard (0-based) this process runs. Merge shard CSVs afterwards with extract_results.py.")
 
 
 def select_shard(configs: list[dict], shard_index: int, num_shards: int) -> list[dict]:

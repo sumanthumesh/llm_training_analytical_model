@@ -1,10 +1,12 @@
-"""Generate an htsim-style edgelist for a simple 2-tier topology: A NPUs per
-inner domain (e.g. NVLink), B such domains connected through a single spine
-switch (e.g. scale-out/IB fabric). See topology.py's module docstring for the
-edgelist format this produces.
+"""Generate an htsim-style edgelist for the optical (ring) topology: tp NPUs
+per interposer, each interposer with a local switch, and interposers
+connected directly to each other by one static ring per active outer axis
+(DP, CP, PP) -- no spine switch. The outer bandwidth budget is split across
+the rings by ring_bandwidth_ratios. See topology.py's module docstring for
+the edgelist format this produces.
 
-Host h<i> belongs to domain i // A -- pick A to match whatever grouping (e.g.
-your trace's tensor-parallel degree) should map to a single NVLink domain.
+Host h<i> belongs to interposer i // npus_per_domain; tp must be innermost in
+axis_order so that each interposer is exactly one tp group.
 """
 
 from __future__ import annotations
@@ -19,60 +21,6 @@ from itertools import product
 
 import coords
 
-
-def generate_dgx_edgelist(
-    npus_per_domain: int,
-    num_domains: int,
-    inner_bandwidth_gbps: float,
-    inner_latency_ns: float,
-    outer_bandwidth_gbps: float,
-    outer_latency_ns: float,
-    queue_bytes: int = 65536,
-    inner_switch_latency_ns: float = 0,
-    outer_switch_latency_ns: float = 0,
-) -> str:
-    num_hosts = npus_per_domain * num_domains
-    multi_domain = num_domains > 1
-    spine = f"s{num_domains}"
-    num_switches = num_domains + (1 if multi_domain else 0)
-    num_links = num_hosts + (num_hosts if multi_domain else 0)
-
-    lines = [
-        f"# {npus_per_domain} NPUs/domain x {num_domains} domain(s)",
-        f"Hosts {num_hosts}",
-        f"Switches {num_switches}",
-        f"Links {num_links}",
-        "",
-        f"Default_speed_Gbps {inner_bandwidth_gbps}",
-        f"Default_latency_ns {inner_latency_ns}",
-        f"Default_queue_bytes {queue_bytes}",
-        # Default_switch_latency_ns is parsed by topology.py but never applied
-        # to a switch that lacks an explicit override -- it's write-only right
-        # now -- so every switch below gets its own explicit 'switch' line
-        # instead of relying on this default. Separately: collectives.py's
-        # route_hop only sums per-link latency_ns today, so switch_latency_ns
-        # doesn't affect simulated duration yet either way, until that's wired
-        # into the cost model.
-        f"Default_switch_latency_ns {inner_switch_latency_ns}",
-        "",
-    ]
-    for domain in range(num_domains):
-        lines.append(f"switch s{domain} switch_latency_ns {inner_switch_latency_ns}")
-    if multi_domain:
-        lines.append(f"switch {spine} switch_latency_ns {outer_switch_latency_ns}")
-    lines.append("")
-
-    for domain in range(num_domains):
-        leaf = f"s{domain}"
-        for local_idx in range(npus_per_domain):
-            host = domain * npus_per_domain + local_idx
-            lines.append(f"link h{host} {leaf} direction bi")
-            if multi_domain:
-                lines.append(
-                    f"link h{host} {spine} direction bi speed_Gbps {outer_bandwidth_gbps} latency_ns {outer_latency_ns}"
-                )
-
-    return "\n".join(lines) + "\n"
 
 def generate_opt_edgelist(
     npus_per_domain: int,
@@ -122,7 +70,7 @@ def generate_opt_edgelist(
     def domain_coords(domain: int) -> tuple[int, int, int]:
         # Interposer `domain`'s hosts are h[domain*npus_per_domain :
         # (domain+1)*npus_per_domain], same contiguous-tp-block convention as
-        # generate_dgx_edgelist -- consistent with trace_generator.py's own
+        # gen_dgx_topology.py -- consistent with trace_generator.py's own
         # numbering as long as both were given the same --axis-order.
         c = coords.rank_to_coords(domain, outer_sizes, outer_axis_order)
         return c["dp"], c["cp"], c["pp"]
@@ -250,7 +198,7 @@ def generate_opt_edgelist(
 
     # Host -> local OCS links: no override, so these inherit the defaults
     # above (inner_bandwidth_gbps/inner_latency_ns) -- same pattern as
-    # generate_dgx_edgelist's host-leaf links.
+    # gen_dgx_topology.py's host-leaf links.
     for domain in range(num_domains):
         leaf = f"s{domain}"
         for local_idx in range(npus_per_domain):
@@ -261,14 +209,12 @@ def generate_opt_edgelist(
     axis_ratio = {"pp": pp_ratio, "cp": cp_ratio, "dp": dp_ratio}
     axis_rings = {"pp": pp_rings, "cp": cp_rings, "dp": dp_rings}
 
-    # Inner OCS to Outer OCS links: this is where ring_bandwidth_ratios is
-    # actually enforced -- it's the local interposer's own port budget being
-    # split across axes, not a property of the physical link to the next
-    # interposer (that's the outer-outer link below, at full
-    # outer_bandwidth_gbps). Latency is hardcoded to 0: this link doesn't
-    # physically exist (the outer-dim switches are a modeling device, not a
-    # real hop), so outer_latency_ns belongs entirely on the outer-outer
-    # link below, which IS the real inter-interposer hop.
+    # Inner OCS to Outer OCS links: each active axis gets
+    # outer_bandwidth_gbps * its ratio of the interposer's port budget.
+    # Latency is hardcoded to 0: this link doesn't physically exist (the
+    # outer-dim switches are a modeling device, not a real hop), so
+    # outer_latency_ns belongs entirely on the outer-outer ring link below,
+    # which IS the real inter-interposer hop.
     for domain in range(num_domains):
         inner_switch = f"s{domain}"
         for axis in active_axes:
@@ -280,11 +226,9 @@ def generate_opt_edgelist(
 
     # Outer OCS to Outer OCS ring links: one ring per (other two axes')
     # coordinate combination, per get_all_axis_switches -- closes from the
-    # last domain in each ring back to the first. Full outer_bandwidth_gbps
-    # here, not ratio-scaled: the ratio already applied once, above, to how
-    # much of the inner switch's own port budget reaches this ring at all;
-    # the physical link between two interposers' same-axis ports runs at
-    # its own full rate once it's on the wire.
+    # last domain in each ring back to the first. Ratio-scaled the same as
+    # the inner-to-outer link above (outer_bandwidth_gbps * the axis's
+    # ratio), so each axis's ring runs at its share of the budget end to end.
     for axis in active_axes:
         # print(f"Generating links for {axis} ring(s) (outer bandwidth ratio {axis_ratio[axis]})")
         for ring in axis_rings[axis]:

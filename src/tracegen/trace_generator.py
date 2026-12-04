@@ -147,30 +147,6 @@ def make_comp_node(subtype:str, name:str, deps:List, comps:List)->Node:
         comps
     )
 
-class CommGroupTracker:
-    def __init__(self):
-        self.comm_groups:Dict[Set[int], int] = {}
-
-    def exists(self, nodes:List[int]|Set[int]) -> bool:
-        if isinstance(nodes, list):
-            nodes = set(nodes)
-        return nodes in self.comm_groups
-
-    def fetch(self, nodes:List[int]|Set[int]) -> int:
-        if isinstance(nodes, list):
-            nodes = set(nodes)
-        return self.comm_groups[nodes]
-
-    def add(self, nodes:List[int]|Set[int]) -> bool:
-        if isinstance(nodes, list):
-            nodes = set(nodes)
-        if nodes in self.comm_groups:
-            return False
-        else:
-            new_id = len(self.comm_groups)
-            self.comm_groups[nodes] = new_id
-            return True
-
 sharded_weight_sizes = {
     "W_k": D*H_k/tp*D_h,
     "W_v": D*H_k/tp*D_h,
@@ -1520,8 +1496,7 @@ def matmul_to_json(matmul:MatMul) -> Dict:
 POINT_TO_POINT_SUBTYPES = ("SEND", "RECV", "SEND_RECV")
 
 def write_trace_to_json(nodes:List[Node], filepath:str, compressed:bool=True, axis_order:Tuple[str,...]=None) -> None:
-    #Ignoring comm group deduplication (CommGroupTracker) for now — comm_group is written
-    #as the literal list of involved NPU ids per node, for visual inspection.
+    #comm_group is written as the literal list of involved NPU ids per node.
     #Collective comm_groups are written sorted (that sorted order is the ring
     #order collectives.py walks). Point-to-point ones keep their [sender,
     #receiver] order: sorting them used to turn every backward pipeline
