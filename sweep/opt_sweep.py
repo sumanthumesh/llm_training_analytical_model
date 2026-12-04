@@ -87,7 +87,12 @@ def run_opt_config(config: dict, exp_dir: str, *, trace_kwargs: dict, topo_kwarg
         peak_perf_tflops=topo_kwargs["peak_perf_tflops"], local_mem_bw_gbyteps=topo_kwargs["local_mem_bw_gbyteps"],
         fixed_overhead_ns=topo_kwargs["fixed_overhead_ns"],
         global_batch=trace_kwargs["global_batch"], seq_len=trace_kwargs["seq_len"],
-        extra_result_fields={**flatten_config_for_result(config), "num_npus": config["dp"] * config["cp"] * config["pp"] * config["tp"], "exp_dir": exp_dir},
+        extra_result_fields={
+            **flatten_config_for_result(config), "num_npus": config["dp"] * config["cp"] * config["pp"] * config["tp"],
+            # Same field names ring_sweep.py writes, so results from both line up.
+            "dp_ratio": dp_ratio, "cp_ratio": cp_ratio, "pp_ratio": pp_ratio, "ratio_source": "formula",
+            "exp_dir": exp_dir,
+        },
         axis_gaps=axis_gaps,
     )
 
