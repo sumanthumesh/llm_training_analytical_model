@@ -70,6 +70,12 @@ def tp_domain_axis_orders_and_sizes(sizes: dict, inner_dim_size: int) -> list[tu
     if tp_size <= inner_dim_size:
         variants.append((("dp", "cp", "pp", "tp"), tp_size))
     for adjacent, outer in (("dp", ("cp", "pp")), ("cp", ("dp", "pp")), ("pp", ("dp", "cp"))):
+        # Pairing tp with a size-1 axis leaves the domain as tp alone: the same
+        # topology (and, for pp, the same exp dir name) as the variant above,
+        # so simulating it again only duplicates work -- and two array tasks
+        # writing the same exp dir at once can corrupt each other's run.
+        if sizes[adjacent] == 1:
+            continue
         paired_size = sizes[adjacent] * tp_size
         if paired_size <= inner_dim_size:
             variants.append((outer + (adjacent, "tp"), paired_size))
