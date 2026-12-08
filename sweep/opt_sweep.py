@@ -90,7 +90,7 @@ def run_opt_config(config: dict, exp_dir: str, *, trace_kwargs: dict, topo_kwarg
         extra_result_fields={
             **flatten_config_for_result(config), "num_npus": config["dp"] * config["cp"] * config["pp"] * config["tp"],
             # Same field names ring_sweep.py writes, so results from both line up.
-            "dp_ratio": dp_ratio, "cp_ratio": cp_ratio, "pp_ratio": pp_ratio, "ratio_source": "formula",
+            "dp_ratio": dp_ratio, "cp_ratio": cp_ratio, "pp_ratio": pp_ratio, "ratio_source": "formula_sqrt",
             "exp_dir": exp_dir,
         },
         axis_gaps=axis_gaps,
