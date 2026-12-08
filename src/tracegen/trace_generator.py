@@ -1,6 +1,7 @@
 import argparse
 import csv
 import functools
+import math
 import os
 import sys
 import json
@@ -1739,6 +1740,7 @@ def ring_bandwidth_ratios_from_formulas(
     bytes_per_element: int = 2,
     recompute_activations: bool = False,
     reuse_fwd_fsdp: bool = False,
+    split: str = "sqrt",
 ) -> Tuple[float, float, float]:
     """(dp_ratio, cp_ratio, pp_ratio) for gen_opt_topology.py's
     ring_bandwidth_ratios, derived from this exact config's own closed-form
@@ -1746,6 +1748,22 @@ def ring_bandwidth_ratios_from_formulas(
     static split -- the per-axis bandwidth each config actually needs varies
     with (dp, cp, pp, tp, microbatch_size, recompute, reuse), so one static
     ratio under- or over-provisions some rings depending on the config.
+
+    split="sqrt" (default): ratio_a = sqrt(b_a) / sum_k sqrt(b_k), where b_a
+    is the per-axis byte demand below. The rings mostly carry traffic at
+    different times (CP/PP inside the layer's critical path, DP as FSDP
+    prefetch), so their transfer times add up rather than overlap, and
+    minimizing sum_a b_a / ratio_a subject to sum_a ratio_a = 1 gives
+    ratio_a proportional to sqrt(b_a).
+
+    split="bytes": ratio_a = b_a / sum_k b_k, the original byte-proportional
+    split. It gives every ring the same busy time, which is only optimal if
+    the rings all run concurrently and the step waits for the slowest. In
+    practice it starves CP and PP, whose traffic is small but blocking. On
+    dp256 cp8 pp1 tp8 mb4 (exp_ring_sweep_dp256_cp8_pp1_*) it gave CP
+    3.9% (FP8) / 5.6% (BF16) and was 25% / 18% slower than the best grid
+    point. The sqrt split gives CP 16.7% / 19.5%, within about 1% of the best
+    point on both. Kept so older results can be reproduced.
 
     Per-axis demand is the bytes ONE NPU sends on that axis over the whole
     step (TP excluded -- TP never crosses the outer rings, it's
@@ -1797,6 +1815,11 @@ def ring_bandwidth_ratios_from_formulas(
     # transfers per microbatch, each of pipeline_transfer bytes.
     pp_sends_busiest_npu = int((sympy.Min(2, pp - 1) * B / dp / M).subs(SUBSTITUTE_VALUES))
     weights["PP"] = pp_sends_busiest_npu * int(RESOLVED_SHARDING_FORMULAS["pipeline_transfer"].subs(SUBSTITUTE_VALUES))
+
+    if split == "sqrt":
+        weights = {axis: math.sqrt(w) for axis, w in weights.items()}
+    elif split != "bytes":
+        raise ValueError(f"split must be 'sqrt' or 'bytes', got {split!r}")
 
     total_weight = sum(weights.values())
     if total_weight == 0:
