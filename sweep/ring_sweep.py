@@ -13,9 +13,10 @@ The config flags are the same as opt_single_config.py's. Only the ring
 ratios vary: every point on a grid over the simplex dp_ratio + cp_ratio +
 pp_ratio = 1, with spacing --step, optionally narrowed per axis with
 --dp-range/--cp-range/--pp-range, or an explicit list via --ratios. The
-ratios ring_bandwidth_ratios_from_formulas would pick (the byte-proportional
+ratios ring_bandwidth_ratios_from_formulas would pick (the sqrt-of-bytes
 split opt_sweep.py uses) are always added as a baseline point unless
---no-formula-baseline.
+--no-formula-baseline. Results from before that change used the
+byte-proportional split as the baseline.
 
 Axes of size 1 have no ring (gen_opt_topology.py only builds rings for axes
 with size > 1), so any bandwidth given to them would simply be lost. Their
