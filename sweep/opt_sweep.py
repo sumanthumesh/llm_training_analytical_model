@@ -7,9 +7,10 @@ Two-phase, matching how expensive each phase is (see sweep_common.py):
 
 1. Cheap, in-process, all candidates: compute every (dp,cp,pp,tp,mb,recompute,
    reuse) combo's peak per-rank memory footprint and keep only the ones that
-   fit --mem-per-npu, then attach the one representative axis_order each
-   needs (see REPRESENTATIVE_AXIS_ORDER below -- axis_order among dp/cp/pp
-   doesn't affect this topology, so there's no need to sweep it here).
+   fit --mem-per-npu, then attach one axis_order per distinct way of filling
+   the --inner-dim-size interposer (see expand_to_topology_configs below):
+   just one when tp fills it, one per dp/cp/pp axis that can share it with
+   tp when tp is smaller.
 
 2. Expensive, one real trace_generator.py + simulate() run per surviving
    config, in parallel worker processes. Each gets its own persistent exp dir
@@ -20,6 +21,7 @@ Two-phase, matching how expensive each phase is (see sweep_common.py):
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import sys
 
@@ -32,32 +34,50 @@ from network.gen_opt_topology import generate_opt_edgelist
 from tracegen.trace_generator import ring_bandwidth_ratios_from_formulas
 import coords
 
-# generate_opt_edgelist always sizes the inner domain to exactly tp (see its
-# own docstring/assertion) -- --inner-dim-size only caps how large tp is
-# allowed to be during the memory-feasibility pass, it's never fed into
-# topology generation as an actual domain size. So dp/cp/pp's relative order
-# never changes which physical links a config ends up with here: they're
-# always entirely in the outer ring, regardless of axis_order. A single
-# representative order is therefore enough -- no need to multiply the sweep
-# by 6 permutations that are topologically identical for this script.
-#
-# This stops being true once a topology generator can grow the inner domain
-# past tp by absorbing an adjacent axis (dgx_sweep.py's planned
-# --inner-dim-size up to 64, via coords.inner_axes_for_domain_size) -- at
-# that point axis_order will matter again and this collapse needs to go.
-REPRESENTATIVE_AXIS_ORDER = coords.DEFAULT_AXIS_ORDER
+def inner_split_desc(inner_split: dict, axis_order) -> str:
+    """e.g. "cp2xtp4" -- which ranks share one interposer."""
+    return "x".join(f"{a}{inner_split[a]}" for a in axis_order if inner_split[a] > 1)
 
 
-def expand_to_topology_configs(base_configs: list[dict]) -> list[dict]:
-    """Attaches the one representative axis_order to each memory-feasible
-    (dp,cp,pp,tp,mb,recompute,reuse) base config -- see
-    REPRESENTATIVE_AXIS_ORDER above for why sweeping axis_order itself isn't
-    needed for this topology."""
-    return [{**base, "axis_order": REPRESENTATIVE_AXIS_ORDER} for base in base_configs]
+def expand_to_topology_configs(base_configs: list[dict], inner_dim_size: int) -> list[dict]:
+    """One config per distinct way of filling an --inner-dim-size interposer.
+
+    The interposer is a fixed --inner-dim-size NPUs (see generate_opt_edgelist):
+    tp always sits innermost, and if tp is smaller the next axes inward in
+    axis_order fill the rest (coords.inner_split_for_domain_size), possibly
+    taking only part of an axis (tp4 with cp8 -> cp2 inside, a 4-interposer
+    CP ring outside). Only which part of each axis is inside changes the
+    topology; the order of the axes left fully outside doesn't. So every
+    permutation of dp/cp/pp (tp last) is tried, and one representative
+    axis_order is kept per distinct inner split.
+
+    When tp == inner_dim_size every permutation gives the same split (tp
+    alone), and the first permutation, dp,cp,pp,tp, is kept -- the same
+    single axis_order (and so the same exp dir names) this sweep always used.
+    """
+    configs = []
+    for base in base_configs:
+        sizes = {"dp": base["dp"], "cp": base["cp"], "pp": base["pp"], "tp": base["tp"]}
+        seen = set()
+        for outer in itertools.permutations(("dp", "cp", "pp")):
+            axis_order = outer + ("tp",)
+            try:
+                split = coords.inner_split_for_domain_size(inner_dim_size, sizes, axis_order)
+            except ValueError:
+                continue
+            key = tuple(sorted((a, k) for a, k in split.items() if k > 1))
+            if key in seen:
+                continue
+            seen.add(key)
+            configs.append({**base, "axis_order": axis_order})
+    return configs
 
 
 def run_opt_config(config: dict, exp_dir: str, *, trace_kwargs: dict, topo_kwargs: dict, axis_gaps: bool = False) -> dict:
     trace_path = generate_trace(exp_dir, config, **trace_kwargs)
+    inner_dim_size = topo_kwargs["inner_dim_size"]
+    inner_split = coords.inner_split_for_domain_size(
+        inner_dim_size, {a: config[a] for a in ("dp", "cp", "pp", "tp")}, config["axis_order"])
 
     # Per-config, not a static split -- the per-axis bandwidth each config
     # actually needs varies with (dp,cp,pp,tp,mb,recompute,reuse), so one
@@ -71,12 +91,13 @@ def run_opt_config(config: dict, exp_dir: str, *, trace_kwargs: dict, topo_kwarg
         dp_degree=config["dp"], cp_degree=config["cp"], pp_degree=config["pp"], tp_degree=config["tp"],
         bytes_per_element=trace_kwargs["bytes_per_element"],
         recompute_activations=config["recompute_activations"], reuse_fwd_fsdp=config["reuse_fwd_weights"],
+        inner_split=inner_split,
     )
     edgelist = generate_opt_edgelist(
-        config["tp"], config["dp"], config["cp"], config["pp"], config["axis_order"],
+        inner_dim_size, config["dp"], config["cp"], config["pp"], config["axis_order"],
         topo_kwargs["inner_bandwidth_gbps"], topo_kwargs["inner_latency_ns"],
         topo_kwargs["outer_bandwidth_gbps"], topo_kwargs["outer_latency_ns"],
-        [dp_ratio, cp_ratio, pp_ratio],
+        [dp_ratio, cp_ratio, pp_ratio], tp=config["tp"],
     )
     edgelist_path = os.path.join(exp_dir, "topology.edgelist")
     with open(edgelist_path, "w") as f:
@@ -91,6 +112,7 @@ def run_opt_config(config: dict, exp_dir: str, *, trace_kwargs: dict, topo_kwarg
             **flatten_config_for_result(config), "num_npus": config["dp"] * config["cp"] * config["pp"] * config["tp"],
             # Same field names ring_sweep.py writes, so results from both line up.
             "dp_ratio": dp_ratio, "cp_ratio": cp_ratio, "pp_ratio": pp_ratio, "ratio_source": "formula_sqrt",
+            "inner_domain": inner_split_desc(inner_split, config["axis_order"]),
             "exp_dir": exp_dir,
         },
         axis_gaps=axis_gaps,
@@ -102,8 +124,9 @@ if __name__ == "__main__":
     parser.add_argument("--num-npus", type=int, required=True, help="Total NPU budget (dp*cp*pp*tp must equal this).")
     parser.add_argument("--type", type=str, choices=["opt"], default="opt", help="Topology type (only 'opt' is implemented here -- see dgx_sweep.py).")
     parser.add_argument("--mem-per-npu", type=float, required=True, help="Peak per-rank memory budget, in GB.")
-    parser.add_argument("--inner-dim-size", type=int, default=8, help="Max tp (interposer size) -- default 8.")
-    parser.add_argument("--min-tp", type=int, default=None, help="Minimum tp to consider (default: min(8, --inner-dim-size)). Mainly for smoke-testing with a smaller NPU budget than the default floor allows.")
+    parser.add_argument("--inner-dim-size", type=int, default=8, help="NPUs per interposer (default 8). Also the max tp. When tp is smaller, dp, cp or pp ranks fill the rest of the interposer, and each choice is simulated as its own config.")
+    parser.add_argument("--min-tp", type=int, default=None, help="Minimum tp to consider (default: min(8, --inner-dim-size)). Below --inner-dim-size, part of dp, cp or pp moves inside the interposer.")
+    parser.add_argument("--max-tp", type=int, default=None, help="Maximum tp to consider (default: --inner-dim-size). E.g. --min-tp 4 --max-tp 4 simulates only the tp4 configs, skipping tp8 ones already simulated by an earlier sweep.")
     parser.add_argument("--global-batch-size", type=int, default=2048, help="Global batch size (default: 2048).")
     parser.add_argument("--seq-len", type=int, default=8192, help="Sequence length (default: 8192).")
     parser.add_argument("--layers", type=int, default=128)
@@ -130,16 +153,19 @@ if __name__ == "__main__":
 
     if not args.dry_run and args.output_dir is None:
         parser.error("--output-dir is required unless --dry-run is given.")
+    max_tp = args.max_tp if args.max_tp is not None else args.inner_dim_size
+    if max_tp > args.inner_dim_size:
+        parser.error(f"--max-tp {max_tp} can't exceed --inner-dim-size {args.inner_dim_size}: tp must fit inside one interposer.")
 
     print("Phase 1: computing mem_footprint for all candidate configs...")
     base_configs = memory_feasible_base_configs(
         args.num_npus, args.mem_per_npu,
         args.global_batch_size, args.seq_len,
         args.layers, args.kv_heads, args.q_heads, args.head_dim, args.ffn_dim, args.vocab,
-        args.bytes_per_element, max_tp=args.inner_dim_size,
+        args.bytes_per_element, max_tp=max_tp,
         min_tp=args.min_tp if args.min_tp is not None else min(8, args.inner_dim_size),
     )
-    configs = expand_to_topology_configs(base_configs)
+    configs = expand_to_topology_configs(base_configs, args.inner_dim_size)
     print(f"{len(base_configs)} memory-feasible (dp,cp,pp,tp,mb,recompute,reuse) configs -- {len(configs)} configs total to simulate.")
     if args.num_shards > 1:
         configs = select_shard(configs, args.shard_index, args.num_shards)
@@ -156,6 +182,7 @@ if __name__ == "__main__":
         single_comm=args.single_comm, fsdp_prefetch=args.fsdp_prefetch,
     )
     topo_kwargs = dict(
+        inner_dim_size=args.inner_dim_size,
         inner_bandwidth_gbps=args.inner_bandwidth_gbps, inner_latency_ns=args.inner_latency_ns,
         outer_bandwidth_gbps=args.outer_bandwidth_gbps, outer_latency_ns=args.outer_latency_ns,
         peak_perf_tflops=args.peak_perf_tflops, local_mem_bw_gbyteps=args.local_mem_bw_gbyteps,

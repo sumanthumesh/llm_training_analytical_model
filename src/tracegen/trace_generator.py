@@ -189,6 +189,9 @@ class MatMul:
     inputB:List[sympy.Expr]
     contracting_dims:List[sympy.Expr]
     output:List[sympy.Expr]
+    #Explicit FLOPs expression, for ops the generic union-of-dims rule below
+    #can't express (see ATTN_CORE_FLOPS). None = use the generic rule.
+    flops_override:sympy.Expr | None = None
     FLOPs:sympy.Expr = field(init=False)
     FLOPs_str:str = field(init=False)
     FLOPs_numeric:int = field(init=False)
@@ -205,7 +208,10 @@ class MatMul:
         #contracting dim appears in both inputA and inputB but only once in
         #their union, so this is exactly 2 * output_size * contracted_size --
         #one multiply and one add per MAC -- without needing output at all.
-        self.FLOPs = 2 * sympy.prod(set(self.inputA) | set(self.inputB))
+        if self.flops_override is not None:
+            self.FLOPs = self.flops_override
+        else:
+            self.FLOPs = 2 * sympy.prod(set(self.inputA) | set(self.inputB))
         self.FLOPs_str, self.FLOPs_numeric = _resolve_expr(self.FLOPs)
         #Total element count moved for this op -- inputA + inputB + output,
         #each its own product (not a union: unlike FLOPs, a dim shared between
@@ -220,6 +226,15 @@ class MatMul:
 
     def __str__(self):
         return f"[{','.join(str(x) for x in self.inputA)}] x [{','.join(str(x) for x in self.inputB)}] -> [{','.join(str(x) for x in self.output)}]"
+
+#FLOPs of each attention-core matmul (Q@K^T, S@V and their four backward
+#matmuls), per rank: H_q/tp query heads x S/cp query tokens x S keys x D_h.
+#Needed because under GQA the KV-head dim H_k/tp is not an independent loop --
+#each query head reads KV head q // (H_q/H_k) -- but it is a different symbol
+#from H_q/tp, so the generic union-of-dims rule would multiply it in
+#(Q@K, S@V, dA@Vhat, dS@Khat: off by H_k/tp), and an output-based rule would
+#miss the hidden sum over the query heads of a group (S@dA, dS@Q: dK/dV).
+ATTN_CORE_FLOPS = 2*M*(S/cp)*S*D_h*H_q/tp
 
 sharding_formulas = {
     "fwd_cp_all_gather_kv" : 2*M*S*H_k/tp*D_h,
@@ -525,8 +540,8 @@ def single_layer_forward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None,p
     )
 
     comp_attn_score_output_projection = [
-        [MatMul("Q@K",[M,S/cp,H_q/tp,D_h],[M,S,H_k/tp,D_h],[D_h],[M,H_q/tp,S/cp,S])],
-        [MatMul("S@V",[M,H_q/tp,S/cp,S],[M,S,H_k/tp,D_h],[S],[M,S/cp,H_q/tp,D_h])],
+        [MatMul("Q@K",[M,S/cp,H_q/tp,D_h],[M,S,H_k/tp,D_h],[D_h],[M,H_q/tp,S/cp,S],flops_override=ATTN_CORE_FLOPS)],
+        [MatMul("S@V",[M,H_q/tp,S/cp,S],[M,S,H_k/tp,D_h],[S],[M,S/cp,H_q/tp,D_h],flops_override=ATTN_CORE_FLOPS)],
         [MatMul("A@W_oA",[M,S/cp,H_q/tp,D_h],[H_q/tp,D_h,D],[H_q/tp,D_h],[M,S/cp,D])]
     ]
 
@@ -755,8 +770,8 @@ def single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, segment, 
         )
 
         recompute_score_attn = [
-            [MatMul("Q@K",[M,S/cp,H_q/tp,D_h],[M,S,H_k/tp,D_h],[D_h],[M,H_q/tp,S/cp,S])],
-            [MatMul("S@V",[M,H_q/tp,S/cp,S],[M,S,H_k/tp,D_h],[S],[M,S/cp,H_q/tp,D_h])],
+            [MatMul("Q@K",[M,S/cp,H_q/tp,D_h],[M,S,H_k/tp,D_h],[D_h],[M,H_q/tp,S/cp,S],flops_override=ATTN_CORE_FLOPS)],
+            [MatMul("S@V",[M,H_q/tp,S/cp,S],[M,S,H_k/tp,D_h],[S],[M,S/cp,H_q/tp,D_h],flops_override=ATTN_CORE_FLOPS)],
         ]
         recompute_attn_node = make_comp_node(
             "MATMUL",
@@ -937,12 +952,12 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
             MatMul("A@dAo",[M,S/cp,H_q/tp,D_h],[M,S/cp,D],[M,S/cp],[H_q/tp,D_h,D]),
         ],
         [
-            MatMul("dA@Vhat",[M,S/cp,H_q/tp,D_h],[M,S,H_k/tp,D_h],[D_h],[M,H_q/tp,S/cp,S]),
-            MatMul("S@dA",[M,H_q/tp,S/cp,S],[M,S/cp,H_q/tp,D_h],[S/cp],[M,S,H_k/tp,D_h]),
+            MatMul("dA@Vhat",[M,S/cp,H_q/tp,D_h],[M,S,H_k/tp,D_h],[D_h],[M,H_q/tp,S/cp,S],flops_override=ATTN_CORE_FLOPS),
+            MatMul("S@dA",[M,H_q/tp,S/cp,S],[M,S/cp,H_q/tp,D_h],[S/cp],[M,S,H_k/tp,D_h],flops_override=ATTN_CORE_FLOPS),
         ],
         [
-            MatMul("dS@Khat",[M,H_q/tp,S/cp,S],[M,S,H_k/tp,D_h],[S],[M,S/cp,H_q/tp,D_h]),
-            MatMul("dS@Q",[M,H_q/tp,S/cp,S],[M,S/cp,H_q/tp,D_h],[S/cp],[M,S,H_k/tp,D_h]),
+            MatMul("dS@Khat",[M,H_q/tp,S/cp,S],[M,S,H_k/tp,D_h],[S],[M,S/cp,H_q/tp,D_h],flops_override=ATTN_CORE_FLOPS),
+            MatMul("dS@Q",[M,H_q/tp,S/cp,S],[M,S/cp,H_q/tp,D_h],[S/cp],[M,S,H_k/tp,D_h],flops_override=ATTN_CORE_FLOPS),
         ]
     ]
     attn_backward_dep_id = tp_all_reduce_ffn_sync_node.id
@@ -1741,6 +1756,7 @@ def ring_bandwidth_ratios_from_formulas(
     recompute_activations: bool = False,
     reuse_fwd_fsdp: bool = False,
     split: str = "sqrt",
+    inner_split: Dict[str, int] | None = None,
 ) -> Tuple[float, float, float]:
     """(dp_ratio, cp_ratio, pp_ratio) for gen_opt_topology.py's
     ring_bandwidth_ratios, derived from this exact config's own closed-form
@@ -1764,6 +1780,16 @@ def ring_bandwidth_ratios_from_formulas(
     3.9% (FP8) / 5.6% (BF16) and was 25% / 18% slower than the best grid
     point. The sqrt split gives CP 16.7% / 19.5%, within about 1% of the best
     point on both. Kept so older results can be reproduced.
+
+    inner_split: {axis: ranks of that axis inside one interposer}, from
+    coords.inner_split_for_domain_size (default: none of dp/cp/pp inside,
+    i.e. the interposer is exactly one tp group). Only traffic that leaves
+    the interposer needs ring bandwidth. For an axis with k ranks inside, a
+    ring step crosses the interposer boundary on only 1 of every k hops, so
+    its demand is divided by k; an axis that's entirely inside (outer size 1)
+    has no ring and gets 0. PP counts the busiest interposer's boundary
+    stages: min(2, outer_pp - 1) transfers per microbatch from 1/k of its
+    NPUs.
 
     Per-axis demand is the bytes ONE NPU sends on that axis over the whole
     step (TP excluded -- TP never crosses the outer rings, it's
@@ -1815,6 +1841,22 @@ def ring_bandwidth_ratios_from_formulas(
     # transfers per microbatch, each of pipeline_transfer bytes.
     pp_sends_busiest_npu = int((sympy.Min(2, pp - 1) * B / dp / M).subs(SUBSTITUTE_VALUES))
     weights["PP"] = pp_sends_busiest_npu * int(RESOLVED_SHARDING_FORMULAS["pipeline_transfer"].subs(SUBSTITUTE_VALUES))
+
+    # Only bytes that leave the interposer need ring bandwidth (see docstring).
+    if inner_split:
+        degrees = {"DP": dp_degree, "CP": cp_degree, "PP": pp_degree}
+        for axis in ("DP", "CP", "PP"):
+            k = inner_split.get(axis.lower(), 1)
+            if k == 1:
+                continue
+            outer = degrees[axis] // k
+            if outer == 1:
+                weights[axis] = 0.0
+            elif axis == "PP":
+                weights[axis] = (min(2, outer - 1) * global_batch // dp_degree // microbatch_size
+                                 * int(RESOLVED_SHARDING_FORMULAS["pipeline_transfer"].subs(SUBSTITUTE_VALUES)) / k)
+            else:
+                weights[axis] /= k
 
     if split == "sqrt":
         weights = {axis: math.sqrt(w) for axis, w in weights.items()}

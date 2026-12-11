@@ -104,3 +104,49 @@ def inner_axes_for_domain_size(
         f"axis_order={','.join(axis_order)} with sizes={sizes}; achievable domain sizes are {achievable}. "
         f"Reorder --axis-order so your desired inner axes are last, or change --npus-per-domain."
     )
+
+
+def inner_split_for_domain_size(
+    npus_per_domain: int, sizes: Dict[str, int], axis_order: Tuple[str, ...] = DEFAULT_AXIS_ORDER
+) -> Dict[str, int]:
+    """How many ranks of each axis sit inside one domain of npus_per_domain
+    contiguous ranks: {axis: inner_size}, where each axis's size factors as
+    inner_size * outer_size and outer_size = size // inner_size.
+
+    Unlike inner_axes_for_domain_size, an axis may be split across the domain
+    boundary. Domains are filled from the innermost axis outwards: e.g. with
+    axis_order (dp, pp, cp, tp), tp=4, cp=8 and npus_per_domain=8, the domain
+    holds all 4 tp ranks and 2 of the 8 cp ranks -> {tp: 4, cp: 2, pp: 1,
+    dp: 1}, and cp's ring crosses domains between cp ranks 1->2, 3->4, 5->6
+    and 7->0 (an outer ring over cp's 4 outer positions). This only works
+    because domain d holds ranks [d*npus_per_domain, (d+1)*npus_per_domain),
+    which under this mixed-radix numbering is always a full block of the
+    innermost axes plus a contiguous slice of the first axis that doesn't
+    fit whole -- so a domain's index is itself a mixed-radix number over the
+    outer sizes, in the same axis_order.
+
+    Raises ValueError if npus_per_domain doesn't divide the total, or if an
+    axis would have to be split unevenly (neither the remaining domain
+    capacity divides the axis size nor the other way round).
+    """
+    total = 1
+    for axis in axis_order:
+        total *= sizes[axis]
+    if npus_per_domain <= 0 or total % npus_per_domain:
+        raise ValueError(f"npus_per_domain={npus_per_domain} must divide the total of {total} ranks (sizes={sizes})")
+    split: Dict[str, int] = {}
+    remaining = npus_per_domain
+    for axis in reversed(axis_order):
+        size = sizes[axis]
+        if remaining % size == 0:
+            inner = size
+        elif size % remaining == 0:
+            inner = remaining
+        else:
+            raise ValueError(
+                f"axis {axis} (size {size}) can't be split evenly by the remaining domain capacity {remaining} "
+                f"(npus_per_domain={npus_per_domain}, axis_order={','.join(axis_order)}, sizes={sizes})"
+            )
+        split[axis] = inner
+        remaining //= inner
+    return split

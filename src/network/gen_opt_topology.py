@@ -1,12 +1,18 @@
-"""Generate an htsim-style edgelist for the optical (ring) topology: tp NPUs
-per interposer, each interposer with a local switch, and interposers
-connected directly to each other by one static ring per active outer axis
-(DP, CP, PP) -- no spine switch. The outer bandwidth budget is split across
-the rings by ring_bandwidth_ratios. See topology.py's module docstring for
-the edgelist format this produces.
+"""Generate an htsim-style edgelist for the optical (ring) topology:
+npus_per_domain NPUs per interposer, each interposer with a local switch, and
+interposers connected directly to each other by one static ring per active
+outer axis (DP, CP, PP) -- no spine switch. The outer bandwidth budget is
+split across the rings by ring_bandwidth_ratios. See topology.py's module
+docstring for the edgelist format this produces.
 
-Host h<i> belongs to interposer i // npus_per_domain; tp must be innermost in
-axis_order so that each interposer is exactly one tp group.
+Host h<i> belongs to interposer i // npus_per_domain. tp must be innermost in
+axis_order and must fit inside one interposer. If tp < npus_per_domain, the
+rest of the interposer is filled by the next axes inward in axis_order (see
+coords.inner_split_for_domain_size), e.g. tp4 x cp2 in an 8-NPU interposer.
+Traffic between ranks in the same interposer goes over the local switch, and
+each axis's outer ring only spans that axis's outer part (cp8 with 2 inside
+-> a 4-interposer CP ring). With tp == npus_per_domain (the default when tp
+isn't given) the interposer is exactly one tp group, as before.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ def generate_opt_edgelist(
     ring_bandwidth_ratios: List[float],
     queue_bytes: int = 65536,
     switch_latency_ns: float = 0,
+    tp: int | None = None,
 ) -> str:
     #Architecture description
     #There are N npus per interposer
@@ -59,8 +66,24 @@ def generate_opt_edgelist(
             f"gen_opt_topology.py requires tp to be innermost in --axis-order (got {','.join(axis_order)}): "
             "the interposer is always the tp-local domain in this architecture."
         )
+    # How much of each axis lives inside one interposer. With tp ==
+    # npus_per_domain this is {tp: tp, dp: 1, cp: 1, pp: 1} and everything
+    # below is unchanged from the tp-only interposer.
+    if tp is None:
+        tp = npus_per_domain
+    full_sizes = {"dp": dp, "cp": cp, "pp": pp}
+    inner_split = coords.inner_split_for_domain_size(npus_per_domain, {**full_sizes, "tp": tp}, axis_order)
+    if inner_split["tp"] != tp:
+        raise ValueError(f"tp={tp} doesn't fit inside an interposer of {npus_per_domain} NPUs")
+    # From here on dp/cp/pp are the OUTER sizes: the number of interposers
+    # along each axis, i.e. each axis's ring length.
+    dp, cp, pp = (full_sizes[a] // inner_split[a] for a in ("dp", "cp", "pp"))
+    inner_desc = "x".join(f"{a}{inner_split[a]}" for a in axis_order if inner_split[a] > 1)
+
     # dp/cp/pp's relative order among themselves (tp excluded) is what
     # domain_coords/domain_id below actually use -- see coords/__init__.py.
+    # Domain d holds ranks [d*npus_per_domain, (d+1)*npus_per_domain), so its
+    # index is a mixed-radix number over the outer sizes in the same order.
     outer_axis_order = tuple(a for a in axis_order if a != "tp")
     outer_sizes = {"dp": dp, "cp": cp, "pp": pp}
 
@@ -175,8 +198,13 @@ def generate_opt_edgelist(
     num_links = host_to_inner_links + inner_to_outer_links + ring_links
 
 
+    if inner_desc == f"tp{tp}":
+        header = f"# {npus_per_domain} NPUs/domain x {num_domains} domain(s) (dp={dp}, cp={cp}, pp={pp})"
+    else:
+        header = (f"# {npus_per_domain} NPUs/domain ({inner_desc}) x {num_domains} domain(s) "
+                  f"(outer dp={dp}, cp={cp}, pp={pp}; full dp={full_sizes['dp']}, cp={full_sizes['cp']}, pp={full_sizes['pp']}, tp={tp})")
     lines = [
-        f"# {npus_per_domain} NPUs/domain x {num_domains} domain(s) (dp={dp}, cp={cp}, pp={pp}) -- optical topology, interposers ring-connected directly, no spine, axis_order={','.join(axis_order)}",
+        f"{header} -- optical topology, interposers ring-connected directly, no spine, axis_order={','.join(axis_order)}",
         f"Axis_order {','.join(axis_order)}",
         f"Hosts {num_hosts}",
         f"Switches {num_switches}",
@@ -247,10 +275,11 @@ def main():
     parser = argparse.ArgumentParser(
         description="Generate an htsim edgelist for the ring-connected-OCS optical topology."
     )
-    parser.add_argument("-a", "--npus-per-domain", type=int, required=True, help="NPUs per interposer (TP degree).")
-    parser.add_argument("--dp", type=int, required=True, help="Data-parallel degree (number of DP-ring interposers).")
-    parser.add_argument("--cp", type=int, required=True, help="Context-parallel degree (number of CP-ring interposers).")
-    parser.add_argument("--pp", type=int, required=True, help="Pipeline-parallel degree (number of PP-ring interposers).")
+    parser.add_argument("-a", "--npus-per-domain", type=int, required=True, help="NPUs per interposer.")
+    parser.add_argument("--tp", type=int, default=None, help="Tensor-parallel degree (default: --npus-per-domain). If smaller, the next axes inward in --axis-order fill the rest of each interposer.")
+    parser.add_argument("--dp", type=int, required=True, help="Data-parallel degree.")
+    parser.add_argument("--cp", type=int, required=True, help="Context-parallel degree.")
+    parser.add_argument("--pp", type=int, required=True, help="Pipeline-parallel degree.")
     parser.add_argument(
         "--axis-order",
         type=coords.axis_order_arg,
@@ -285,13 +314,15 @@ def main():
         normalized_ratios,
         args.queue_bytes,
         args.switch_latency_ns,
+        tp=args.tp,
     )
     with open(args.output, "w") as f:
         f.write(edgelist)
 
-    num_domains = args.dp * args.cp * args.pp
-    num_hosts = args.npus_per_domain * num_domains
-    print(f"Wrote {args.output}: {num_hosts} hosts across {num_domains} interposer(s) (dp={args.dp}, cp={args.cp}, pp={args.pp}) of {args.npus_per_domain} NPUs each (axis_order={','.join(args.axis_order)})")
+    tp = args.tp if args.tp is not None else args.npus_per_domain
+    num_hosts = args.dp * args.cp * args.pp * tp
+    num_domains = num_hosts // args.npus_per_domain
+    print(f"Wrote {args.output}: {num_hosts} hosts across {num_domains} interposer(s) (dp={args.dp}, cp={args.cp}, pp={args.pp}, tp={tp}) of {args.npus_per_domain} NPUs each (axis_order={','.join(args.axis_order)})")
 
     if args.visualize:
         svg_path = os.path.splitext(args.output)[0] + ".svg"
