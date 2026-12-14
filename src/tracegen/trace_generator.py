@@ -238,12 +238,12 @@ ATTN_CORE_FLOPS = 2*M*(S/cp)*S*D_h*H_q/tp
 
 sharding_formulas = {
     "fwd_cp_all_gather_kv" : 2*M*S*H_k/tp*D_h,
-    "fwd_tp_all_reduce_attn" : M*S/cp*D,
-    "fwd_tp_all_reduce_ffn" : M*S/cp*D,
+    "fwd_tp_reduce_scatter_attn" : M*S/cp*D,
+    "fwd_tp_reduce_scatter_ffn" : M*S/cp*D,
     "fwd_fsdp_all_gather" : per_layer_weight_sizes(),
-    "bwd_tp_all_reduce_ffn" : M*S/cp*D,
+    "bwd_tp_reduce_scatter_ffn" : M*S/cp*D,
     "bwd_cp_reduce_scatter_kv" : 2*M*S*H_k/tp*D_h,
-    "bwd_tp_all_reduce_attn" : M*S/cp*D,
+    "bwd_tp_reduce_scatter_attn" : M*S/cp*D,
     "bwd_fsdp_reduce_scatter" : per_layer_gradient_sizes(),
     "bwd_cp_all_reduce" : per_layer_gradient_sizes()/dp,
     # Sequence parallelism: the activation/gradient handed across a pipeline
@@ -256,10 +256,11 @@ sharding_formulas = {
     "pipeline_transfer" : M*S/cp/tp*D,
     # Sequence parallelism: X/RA rest sharded across TP ([M,S/cp/tp,D]) and
     # are gathered to the full [M,S/cp,D] whenever a TP-sharded matmul (or a
-    # wgrad needing the full activation) needs them -- same total size as
-    # the tp_all_reduce formulas above, since gathering X/RA up front plus
-    # reduce-scattering the TP-combined result back down (instead of
-    # all-reducing to a replicated result) moves the same combined bytes.
+    # wgrad needing the full activation) needs them. Like every size here,
+    # this is the full unsharded buffer -- an all-gather's output, a
+    # reduce-scatter's input -- so it equals the tp_reduce_scatter sizes
+    # above; each rank's shard is 1/tp of it. Together one all-gather and one
+    # reduce-scatter move the same bytes as the all-reduce they replace.
     "fwd_tp_all_gather_x" : M*S/cp*D,
     "fwd_tp_all_gather_ra" : M*S/cp*D,
     "bwd_tp_all_gather_dA_o" : M*S/cp*D,
@@ -474,11 +475,11 @@ def single_layer_forward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None,p
     # [M,S/cp,D] only for the span the (replicated-input) column-parallel
     # kvq_projections matmuls actually need it -- mirrors
     # ColumnParallelLinear's "Shard(0) -> Replicate" input redistribution.
-    # Reuses tp_all_reduce_comm_groups's TP-collect/dp,cp,pp-sweep shape since
-    # this is the same TP communicator the attn/ffn collectives below use.
-    tp_all_reduce_comm_groups = permute_axes(-1,-1, pipeline_stage_id,-2)
+    # One TP group per (dp, cp) pair in this stage -- the same TP
+    # communicator every TP all-gather and reduce-scatter in this layer uses.
+    tp_comm_groups = permute_axes(-1,-1, pipeline_stage_id,-2)
     tp_all_gather_x_nodes = []
-    for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
+    for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
         all_gather_x = make_comm_node(
             "ALL_GATHER",
             f"mb{microbatch_id}.layer{layer_id}.fwd.tp_all_gather.x",
@@ -559,25 +560,25 @@ def single_layer_forward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None,p
     # all-reduce (reduce-scatter here + the matching all-gather below cost
     # the same combined (tp-1)/tp + (tp-1)/tp as one 2*(tp-1)/tp all-reduce),
     # just reshaped to match RowParallelLinear's SP boundary.
-    tp_all_reduce_attn_nodes = []
-    for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
-        all_reduce_attn = make_comm_node(
+    tp_reduce_scatter_attn_nodes = []
+    for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
+        reduce_scatter_attn = make_comm_node(
             "REDUCE_SCATTER",
-            f"mb{microbatch_id}.layer{layer_id}.fwd.tp_all_reduce.attn",
+            f"mb{microbatch_id}.layer{layer_id}.fwd.tp_reduce_scatter.attn",
             comm_group,
-            RESOLVED_SHARDING_FORMULAS["fwd_tp_all_reduce_attn"],
+            RESOLVED_SHARDING_FORMULAS["fwd_tp_reduce_scatter_attn"],
             [comp_attn_score_output_projection_node.id],
             degree=TP
         )
-        tp_all_reduce_attn_nodes.append(all_reduce_attn)
+        tp_reduce_scatter_attn_nodes.append(reduce_scatter_attn)
 
-    tp_all_reduce_attn_sync_node = Node(
+    tp_reduce_scatter_attn_sync_node = Node(
         "SYNC",
         "BARRIER",
-        f"mb{microbatch_id}.layer{layer_id}.fwd.post_tp_all_reduce.attn",
+        f"mb{microbatch_id}.layer{layer_id}.fwd.post_tp_reduce_scatter.attn",
         [],
         0,
-        [node.id for node in tp_all_reduce_attn_nodes]
+        [node.id for node in tp_reduce_scatter_attn_nodes]
     )
 
     # RA (now sequence-sharded, straight out of the reduce-scatter above plus
@@ -585,13 +586,13 @@ def single_layer_forward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None,p
     # (replicated-input) column-parallel up-projections, same pattern as X's
     # gather before kvq_projections.
     tp_all_gather_ra_nodes = []
-    for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
+    for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
         all_gather_ra = make_comm_node(
             "ALL_GATHER",
             f"mb{microbatch_id}.layer{layer_id}.fwd.tp_all_gather.ra",
             comm_group,
             RESOLVED_SHARDING_FORMULAS["fwd_tp_all_gather_ra"],
-            [tp_all_reduce_attn_sync_node.id],
+            [tp_reduce_scatter_attn_sync_node.id],
             degree=TP
         )
         tp_all_gather_ra_nodes.append(all_gather_ra)
@@ -619,17 +620,17 @@ def single_layer_forward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None,p
         comp_ffn
     )
 
-    tp_all_reduce_ffn_nodes = []
-    for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
-        all_reduce_ffn = make_comm_node(
+    tp_reduce_scatter_ffn_nodes = []
+    for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
+        reduce_scatter_ffn = make_comm_node(
             "REDUCE_SCATTER",
-            f"mb{microbatch_id}.layer{layer_id}.fwd.tp_all_reduce.ffn",
+            f"mb{microbatch_id}.layer{layer_id}.fwd.tp_reduce_scatter.ffn",
             comm_group,
-            RESOLVED_SHARDING_FORMULAS["fwd_tp_all_reduce_ffn"],
+            RESOLVED_SHARDING_FORMULAS["fwd_tp_reduce_scatter_ffn"],
             [comp_ffn_node.id],
             degree=TP
         )
-        tp_all_reduce_ffn_nodes.append(all_reduce_ffn)
+        tp_reduce_scatter_ffn_nodes.append(reduce_scatter_ffn)
 
     post_layer_sync_node = Node(
         "SYNC",
@@ -637,7 +638,7 @@ def single_layer_forward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None,p
         f"mb{microbatch_id}.layer{layer_id}.fwd.post_layer_sync",
         [],
         0,
-        [node.id for node in tp_all_reduce_ffn_nodes]
+        [node.id for node in tp_reduce_scatter_ffn_nodes]
     )
 
     return [pre_layer_sync_node,post_layer_sync_node,gather_barrier_node]
@@ -671,7 +672,7 @@ def single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, segment, 
     Returns the last node's id, for the caller to point its real backward
     matmul's dep at instead of depending on dep_id directly.
     """
-    tp_all_reduce_comm_groups = permute_axes(-1,-1, pipeline_stage_id,-2)
+    tp_comm_groups = permute_axes(-1,-1, pipeline_stage_id,-2)
 
     if segment == "ffn":
         # RA's gathered (full [M,S/cp,D]) form isn't kept resident once
@@ -680,7 +681,7 @@ def single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, segment, 
         # Re-gather it here, same as single_layer_forward_pass's own
         # tp_all_gather.ra, before replaying the up-projections.
         tp_all_gather_ra_nodes = []
-        for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
+        for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
             all_gather_ra = make_comm_node(
                 "ALL_GATHER",
                 f"mb{microbatch_id}.layer{layer_id}.recomp.tp_all_gather.ra",
@@ -715,7 +716,7 @@ def single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, segment, 
     elif segment == "attn":
         # Same re-gather, for X, before replaying kvq_projections.
         tp_all_gather_x_nodes = []
-        for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
+        for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
             all_gather_x = make_comm_node(
                 "ALL_GATHER",
                 f"mb{microbatch_id}.layer{layer_id}.recomp.tp_all_gather.x",
@@ -787,7 +788,7 @@ def single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, segment, 
 def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None):
     #FSDP reduce scatter is outside the scope of this function
     pipeline_stage_id = pipeline_stage_from_layer_id(layer_id,NUM_LAYERS)
-    tp_all_reduce_comm_groups = permute_axes(-1,-1, pipeline_stage_id,-2)
+    tp_comm_groups = permute_axes(-1,-1, pipeline_stage_id,-2)
 
     pre_layer_sync_node = Node(
         "SYNC",
@@ -843,7 +844,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
     # two dRA_partial terms all depend only on dF_1/dF_2, which are both ready
     # at the same time -- so all four are parallel too, even though dW_1/dW_2
     # don't feed anything downstream (they're GradSync outputs) while the
-    # dRA_partial terms do (their sum, also unmodeled, feeds tp_all_reduce.ffn).
+    # dRA_partial terms do (their sum, also unmodeled, feeds tp_reduce_scatter.ffn).
     comp_ffn_backward = [
         [
             MatMul("dFo@WoF",[M,S/cp,D],[D_ff/tp,D],[D],[M,S/cp,D_ff/tp]),
@@ -869,7 +870,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
     # isn't gated on RECOMPUTE_ACTIVATIONS: dF_o is a fresh gradient every
     # microbatch, not a dropped-and-regenerable forward activation.
     tp_all_gather_dF_o_nodes = []
-    for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
+    for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
         all_gather_dF_o = make_comm_node(
             "ALL_GATHER",
             f"mb{microbatch_id}.layer{layer_id}.bwd.tp_all_gather.dF_o",
@@ -887,7 +888,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
     # Node graph has no notion of a buffer staying resident across that gap
     # to borrow from instead).
     tp_all_gather_ra_wgrad_nodes = []
-    for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
+    for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
         all_gather_ra_wgrad = make_comm_node(
             "ALL_GATHER",
             f"mb{microbatch_id}.layer{layer_id}.bwd.tp_all_gather.ra_wgrad",
@@ -919,28 +920,28 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
     # of "Partial -> Invariant" (all-reduce to a replicated dRA_FFN). Same
     # combined bytes as the old all-reduce, split across this and the gather
     # above, mirroring the forward attn/ffn reduce-scatter change.
-    tp_all_reduce_ffn_nodes = []
-    for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
-        all_reduce_ffn = make_comm_node(
+    tp_reduce_scatter_ffn_nodes = []
+    for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
+        reduce_scatter_ffn = make_comm_node(
             "REDUCE_SCATTER",
-            f"mb{microbatch_id}.layer{layer_id}.bwd.tp_all_reduce.ffn",
+            f"mb{microbatch_id}.layer{layer_id}.bwd.tp_reduce_scatter.ffn",
             comm_group,
-            RESOLVED_SHARDING_FORMULAS["bwd_tp_all_reduce_ffn"],
+            RESOLVED_SHARDING_FORMULAS["bwd_tp_reduce_scatter_ffn"],
             [comp_ffn_backward_node.id],
             degree=TP
         )
-        tp_all_reduce_ffn_nodes.append(all_reduce_ffn)
+        tp_reduce_scatter_ffn_nodes.append(reduce_scatter_ffn)
 
-    tp_all_reduce_ffn_sync_node = Node(
+    tp_reduce_scatter_ffn_sync_node = Node(
         "SYNC",
         "BARRIER",
-        f"mb{microbatch_id}.layer{layer_id}.bwd.post_tp_all_reduce.ffn",
+        f"mb{microbatch_id}.layer{layer_id}.bwd.post_tp_reduce_scatter.ffn",
         [],
         0,
-        [node.id for node in tp_all_reduce_ffn_nodes]
+        [node.id for node in tp_reduce_scatter_ffn_nodes]
     )
 
-    # dA_o (=dRA, post tp_all_reduce.ffn + the unmodeled residual add) is this
+    # dA_o (=dRA, post tp_reduce_scatter.ffn + the unmodeled residual add) is this
     # block's input. Stage 1 (dA, dW_oA) both depend only on dA_o -- parallel.
     # Stage 2 (dS, dV_hat) both depend only on dA (from stage 1) -- parallel;
     # dW_oA doesn't feed either, it's a GradSync output. Stage 3 (dQ, dK_hat)
@@ -960,15 +961,15 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
             MatMul("dS@Q",[M,H_q/tp,S/cp,S],[M,S/cp,H_q/tp,D_h],[S/cp],[M,S,H_k/tp,D_h],flops_override=ATTN_CORE_FLOPS),
         ]
     ]
-    attn_backward_dep_id = tp_all_reduce_ffn_sync_node.id
+    attn_backward_dep_id = tp_reduce_scatter_ffn_sync_node.id
     if RECOMPUTE_ACTIVATIONS:
-        attn_backward_dep_id = single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "attn", tp_all_reduce_ffn_sync_node.id)
+        attn_backward_dep_id = single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "attn", tp_reduce_scatter_ffn_sync_node.id)
 
     # dA_o arrives sequence-sharded for the same reason dF_o does above;
     # dgrad ("dAo@WoA") and wgrad ("A@dAo") both need it gathered across TP
     # first, unconditionally (same reasoning as dF_o's gather).
     tp_all_gather_dA_o_nodes = []
-    for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
+    for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
         all_gather_dA_o = make_comm_node(
             "ALL_GATHER",
             f"mb{microbatch_id}.layer{layer_id}.bwd.tp_all_gather.dA_o",
@@ -1027,7 +1028,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
     # comp_ffn_backward's RA gather above (a later point in the chain than
     # single_layer_recompute's own X gather, if that ran).
     tp_all_gather_x_wgrad_nodes = []
-    for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
+    for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
         all_gather_x_wgrad = make_comm_node(
             "ALL_GATHER",
             f"mb{microbatch_id}.layer{layer_id}.bwd.tp_all_gather.x_wgrad",
@@ -1064,26 +1065,26 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
 
     # dX_attn's TP combine is "Partial -> Shard(0)" under SP, mirroring the
     # forward/ffn-backward reduce-scatter changes above.
-    tp_all_reduce_attn_nodes = []
-    for comm_group in tp_all_reduce_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_all_reduce_comm_groups))]:
+    tp_reduce_scatter_attn_nodes = []
+    for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
 
-        all_reduce_attn = make_comm_node(
+        reduce_scatter_attn = make_comm_node(
             "REDUCE_SCATTER",
-            f"mb{microbatch_id}.layer{layer_id}.bwd.tp_all_reduce.attn",
+            f"mb{microbatch_id}.layer{layer_id}.bwd.tp_reduce_scatter.attn",
             comm_group,
-            RESOLVED_SHARDING_FORMULAS["bwd_tp_all_reduce_attn"],
+            RESOLVED_SHARDING_FORMULAS["bwd_tp_reduce_scatter_attn"],
             [comp_kvq_backward_node.id],
             degree=TP
         )
-        tp_all_reduce_attn_nodes.append(all_reduce_attn)
+        tp_reduce_scatter_attn_nodes.append(reduce_scatter_attn)
 
-    tp_all_reduce_attn_sync_node = Node(
+    tp_reduce_scatter_attn_sync_node = Node(
         "SYNC",
         "BARRIER",
-        f"mb{microbatch_id}.layer{layer_id}.bwd.post_tp_all_reduce.attn",
+        f"mb{microbatch_id}.layer{layer_id}.bwd.post_tp_reduce_scatter.attn",
         [],
         0,
-        [node.id for node in tp_all_reduce_attn_nodes]
+        [node.id for node in tp_reduce_scatter_attn_nodes]
     )
 
     #If this is the last microbatch, then current gradients are dp,cp sharded
@@ -1101,7 +1102,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
                 f"mb{microbatch_id}.layer{layer_id}.bwd.grad_dp_reduce_scatter",
                 comm_group,
                 RESOLVED_SHARDING_FORMULAS["bwd_fsdp_reduce_scatter"],
-                [tp_all_reduce_attn_sync_node.id],
+                [tp_reduce_scatter_attn_sync_node.id],
                 degree=DP
             )
             grad_dp_reduce_scatter_nodes.append(grad_reduce_scatter)
@@ -1144,7 +1145,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
         f"mb{microbatch_id}.layer{layer_id}.bwd.post_layer_sync",
         [],
         0,
-        [tp_all_reduce_attn_sync_node.id]
+        [tp_reduce_scatter_attn_sync_node.id]
     )
 
     return [pre_layer_sync_node,post_layer_sync_node]
@@ -1231,8 +1232,8 @@ def backward_pipeline_stage(layer_ids,pipeline_stage_id,microbatch_id):
     #Connect first layers pre_layer_sync to pre_pipeline_sync
     layers[0][0].deps.append(pre_pipeline_sync_node.id)
 
-    #Wire the layers by connecting current layers this layers all_reduce_ffn to previous layers all_reduce_attn
-    #For example, connect layer 14's all_reduce_ffn to layer 15's all_reduce_attn
+    #Chain the layers: each layer's pre_layer_sync ([0]) depends on the
+    #previous layer's post_layer_sync ([1])
     for layer_id in layer_ids[1:]:
         # print(f"L;{layer_id+1}/{layer_id%L+1} -> L;{layer_id}/{layer_id%L}")
         # print(f"Connecting layer {layer_id%L+1}'s post_layer_sync to layer {layer_id%L}'s pre_layer_sync")
@@ -1651,14 +1652,14 @@ def collectives_from_formulas() -> Counter:
     #TP REDUCE SCATTER (sequence-parallel: replaces the plain all-reduce --
     #same combined bytes as 2*(tp-1)/tp split across this reduce-scatter and
     #the SP all-gather below, see sharding_formulas's own comment)
-    tp_all_reduce_size = int(RESOLVED_SHARDING_FORMULAS["bwd_tp_all_reduce_attn"].subs(SUBSTITUTE_VALUES))
+    tp_reduce_scatter_size = int(RESOLVED_SHARDING_FORMULAS["bwd_tp_reduce_scatter_attn"].subs(SUBSTITUTE_VALUES))
     #This (and the matching SP all-gather) happens twice per layer in forward
     #pass, twice per layer in backward pass -- once each for attn and ffn,
     #each direction -- for each microbatch for each layer for each DP and CP
     #group. Each NPU sends/receives 1/TP of data for (TP-1) steps.
-    tp_all_reduce_count_fml = 4*L*(B/dp/M)*dp*cp
-    tp_all_reduce_count = int(tp_all_reduce_count_fml.subs(SUBSTITUTE_VALUES))
-    add("REDUCE_SCATTER", tp_all_reduce_size, (tp-1)/tp, TP, "TP", tp_all_reduce_count)
+    tp_reduce_scatter_count_fml = 4*L*(B/dp/M)*dp*cp
+    tp_reduce_scatter_count = int(tp_reduce_scatter_count_fml.subs(SUBSTITUTE_VALUES))
+    add("REDUCE_SCATTER", tp_reduce_scatter_size, (tp-1)/tp, TP, "TP", tp_reduce_scatter_count)
 
     #SP ALL GATHER (sequence-parallel: gathers X/RA/dA_o/dF_o across TP back
     #to the full [M,S/cp,D] wherever a TP-sharded matmul needs them). Two

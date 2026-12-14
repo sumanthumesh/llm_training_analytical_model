@@ -22,7 +22,7 @@ import tracegen.compress as compress
 # -- it has to be inferred from the node name, going by trace_generator.py's
 # own naming conventions for each collective call site (fsdp_all_gather,
 # grad_dp_reduce_scatter -> DP; cp_all_gather, cp_reduce_scatter,
-# grad_cp_all_reduce -> CP; tp_all_reduce -> TP; pipeline_stageN_to_M ->
+# grad_cp_all_reduce -> CP; tp_all_gather, tp_reduce_scatter -> TP; pipeline_stageN_to_M ->
 # PP). Checked in this order since "fsdp" itself contains the substring "dp".
 AXIS_PATTERNS = [
     ("PP", re.compile(r"pipeline_stage")),

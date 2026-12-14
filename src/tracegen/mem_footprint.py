@@ -132,8 +132,8 @@ class LayerReprForFoorprint:
             inputs=[self.fwd_tensors["A"], self.weights["W_oA"]],
             outputs=[self.fwd_tensors["A_o"]]
         )
-        tp_all_reduce_attn = LayerReprForFoorprint.Step(
-            name="tp_all_reduce_attn",
+        tp_reduce_scatter_attn = LayerReprForFoorprint.Step(
+            name="tp_reduce_scatter_attn",
             inputs=[self.fwd_tensors["A_o"]],
             outputs=[self.fwd_tensors["A_o_hat"]]
         )
@@ -162,8 +162,8 @@ class LayerReprForFoorprint:
             inputs=[self.fwd_tensors["F"], self.weights["W_oF"]],
             outputs=[self.fwd_tensors["F_o"]]
         )
-        tp_all_reduce_ffn = LayerReprForFoorprint.Step(
-            name="tp_all_reduce_ffn",
+        tp_reduce_scatter_ffn = LayerReprForFoorprint.Step(
+            name="tp_reduce_scatter_ffn",
             inputs=[self.fwd_tensors["F_o"]],
             outputs=[self.fwd_tensors["F_o_hat"]]
         )
@@ -175,13 +175,13 @@ class LayerReprForFoorprint:
             score,
             attn,
             attn_out_proj,
-            tp_all_reduce_attn,
+            tp_reduce_scatter_attn,
             residual_add,
             gather_ra,
             ffn1,
             ffn2,
             ffn_out_proj,
-            tp_all_reduce_ffn
+            tp_reduce_scatter_ffn
         ]
         return fwd_layer_steps
 
@@ -305,8 +305,8 @@ class LayerReprForFoorprint:
         # Reduce-scatter under SP (was an all-reduce pre-SP): dRA_partial is
         # each tp-rank's own partial sum over its D_ff/tp contraction shard,
         # combined straight into dRA_FFN's sharded resting layout.
-        bwd_tp_all_reduce_ffn_dRA = LayerReprForFoorprint.Step(
-            name="bwd_tp_all_reduce_ffn_dRA",
+        bwd_tp_reduce_scatter_ffn_dRA = LayerReprForFoorprint.Step(
+            name="bwd_tp_reduce_scatter_ffn_dRA",
             inputs=[self.bwd_tensors["dRA_partial"]],
             outputs=[self.bwd_tensors["dRA_FFN"]]
         )
@@ -324,7 +324,7 @@ class LayerReprForFoorprint:
         )
 
         # Real gather under SP, same reasoning as bwd_gather_dF_o, for the
-        # attention block's tp_all_reduce.
+        # attention block's tp_reduce_scatter.
         bwd_gather_dA_o = LayerReprForFoorprint.Step(
             name="bwd_gather_dA_o",
             inputs=[self.bwd_tensors["dA_o_hat"]],
@@ -378,11 +378,11 @@ class LayerReprForFoorprint:
         )
 
         # Reduce-scatter under SP (was an all-reduce pre-SP), same reasoning
-        # as bwd_tp_all_reduce_ffn_dRA: dX_partial is each tp-rank's partial
+        # as bwd_tp_reduce_scatter_ffn_dRA: dX_partial is each tp-rank's partial
         # contraction-shard sum, combined straight into dX_attn's sharded
         # resting layout (backward dual of gathering X across tp).
-        bwd_tp_all_reduce_kvq_dX = LayerReprForFoorprint.Step(
-            name="bwd_tp_all_reduce_kvq_dX",
+        bwd_tp_reduce_scatter_kvq_dX = LayerReprForFoorprint.Step(
+            name="bwd_tp_reduce_scatter_kvq_dX",
             inputs=[self.bwd_tensors["dX_partial"]],
             outputs=[self.bwd_tensors["dX_attn"]]
         )
@@ -400,7 +400,7 @@ class LayerReprForFoorprint:
             bwd_ffn_hadamard,
             bwd_gather_ra_wgrad,
             bwd_ffn1,
-            bwd_tp_all_reduce_ffn_dRA,
+            bwd_tp_reduce_scatter_ffn_dRA,
             bwd_add_residual_ffn,
             bwd_residual_add2,
             bwd_gather_dA_o,
@@ -411,7 +411,7 @@ class LayerReprForFoorprint:
             bwd_gather_x_wgrad,
             bwd_kvq_projection,
             bwd_kvq_dx_partial,
-            bwd_tp_all_reduce_kvq_dX,
+            bwd_tp_reduce_scatter_kvq_dX,
             bwd_add_residual_x,
         ]
         return bwd_layer_steps
