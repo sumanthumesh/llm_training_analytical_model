@@ -19,6 +19,10 @@ Edgelist format (see astra-sim/scripts/generate_htsim_topology.py):
 Hosts are named h0..h{N-1} and switches s0..s{M-1}. Both link endpoints can be
 a host or a switch, so leaf-spine (s-s) links are supported as well as
 host-switch links.
+
+Repeating a link line between the same two nodes adds a parallel link: the
+edge's "multiplicity" counts them (see _add_directed_link). Parallel links
+must have the same speed, latency and direction.
 """
 
 from __future__ import annotations
@@ -250,6 +254,29 @@ class LazyRoutingTable:
         return self._cache[key]
 
 
+def _add_directed_link(graph: nx.DiGraph, u: str, v: str, attrs: dict, line: str) -> None:
+    """Adds the directed link u->v, or one more parallel link if u->v exists.
+
+    A DiGraph holds one edge per (u, v), so parallel links are a
+    "multiplicity" count on that edge instead of separate edges. Each one is
+    a separately reservable unit in LinkManager: one collective holds at most
+    one unit of a link (it never stripes a hop across parallel links), and
+    other collectives can use the remaining units at the same time. Hop
+    bandwidth stays one link's speed_Gbps, so parallel links must match.
+    """
+    if not graph.has_edge(u, v):
+        graph.add_edge(u, v, multiplicity=1, **attrs)
+        return
+    edge = graph.edges[u, v]
+    for key in ("speed_Gbps", "latency_ns", "direction"):
+        if edge[key] != attrs[key]:
+            raise ValueError(
+                f"Parallel link {u}->{v} has {key}={attrs[key]!r} but an earlier link between them has "
+                f"{edge[key]!r}; parallel links must match (line: {line!r})"
+            )
+    edge["multiplicity"] += 1
+
+
 def _parse_kv_pairs(tokens: list[str]) -> dict:
     """Parse trailing 'key value key value ...' tokens into a dict, coercing
     each value to float when it looks numeric (the common case -- speed,
@@ -344,9 +371,10 @@ def parse_edgelist(path: str) -> Topology:
                 # gen_opt_topology.py's unidirectional ring links, see the
                 # bidirectional-ring spoke-contention discussion this
                 # convention exists to resolve).
-                graph.add_edge(a, b, speed_Gbps=speed_gbps, latency_ns=latency_ns, direction=direction, **extra)
+                attrs = dict(speed_Gbps=speed_gbps, latency_ns=latency_ns, direction=direction, **extra)
+                _add_directed_link(graph, a, b, attrs, line)
                 if direction == "bi":
-                    graph.add_edge(b, a, speed_Gbps=speed_gbps, latency_ns=latency_ns, direction=direction, **extra)
+                    _add_directed_link(graph, b, a, attrs, line)
             else:
                 raise ValueError(f"Unrecognized edgelist keyword: {keyword!r} in line: {line!r}")
 

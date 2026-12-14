@@ -55,11 +55,19 @@ class LinkManager:
     Topology's docstring) -- so a transfer a->b and a concurrent transfer b->a
     reserve different resources and can proceed at the same time, matching
     collective implementations that drive both directions of a link at once.
+
+    A link with multiplicity k (k parallel links in the edgelist, see
+    topology._add_directed_link) can be held by up to k collectives at once.
+    A single collective still takes at most one unit of any link -- acquire's
+    self-collision check below rejects a second claim on the same (u, v) --
+    so it never spreads a hop, or two of its own hops, across parallel links.
+    `available` is the set of links with at least one free unit.
     """
 
     def __init__(self, env: simpy.Environment, topo: Topology):
         self.env = env
-        self.available = set(topo.graph.edges())
+        self._free_units = {(u, v): d.get("multiplicity", 1) for u, v, d in topo.graph.edges(data=True)}
+        self.available = set(self._free_units)
         self.logger = logging.getLogger("link_manager")
         # Per-link list of pending retry events -- see acquire()/release()'s
         # docstrings for why this replaces a single shared "wake everyone"
@@ -130,7 +138,10 @@ class LinkManager:
                     break
                 chosen |= pick.links
             else:
-                self.available -= chosen
+                for link in chosen:
+                    self._free_units[link] -= 1
+                    if self._free_units[link] == 0:
+                        self.available.discard(link)
                 # Sorted once here, when the collection is finalized, so
                 # release() below (and any other caller) never needs to sort
                 # it again to iterate deterministically -- see
@@ -156,8 +167,8 @@ class LinkManager:
             yield retry
 
     def release(self, links: Tuple[Tuple[str, str], ...]):
-        # .update(), not |= -- |= requires a literal set on the right-hand
-        # side, and links is now a plain (sorted) tuple, not a set.
+        for link in links:
+            self._free_units[link] += 1
         self.available.update(links)
         woken: set[int] = set()
         for link in links:
