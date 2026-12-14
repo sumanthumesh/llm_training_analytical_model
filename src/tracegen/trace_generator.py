@@ -866,13 +866,15 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
         ]
     ]
     # The TP all-gathers below (and recompute's RA gather) move activations
-    # and gradients, not weights, so they only wait for this layer's turn
-    # (pre_layer_sync); the matmuls that use the weights wait for the FSDP
-    # gather (post_fsdp_sync) as well.
-    ffn_backward_dep_id = pre_layer_sync_node.id
+    # and gradients, not weights, and need nothing recompute produces (dF_o
+    # is the incoming gradient; RA was kept, only F1/F2 are regenerated), so
+    # they only wait for this layer's turn (pre_layer_sync). The backward
+    # matmul waits for them, for the FSDP weight gather (post_fsdp_sync) and,
+    # with recompute, for the regenerated F1/F2.
+    ffn_backward_deps = [post_fsdp_sync_node.id]
     if RECOMPUTE_ACTIVATIONS:
-        ffn_backward_dep_id = single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "ffn", pre_layer_sync_node.id,
-                                                     weights_dep_id=post_fsdp_sync_node.id)
+        ffn_backward_deps.append(single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "ffn", pre_layer_sync_node.id,
+                                                        weights_dep_id=post_fsdp_sync_node.id))
 
     # dF_o arrives sequence-sharded (RowParallelLinear's reduce-scatter in
     # the forward -- or, before this backward pass even starts, whatever
@@ -889,7 +891,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
             f"mb{microbatch_id}.layer{layer_id}.bwd.tp_all_gather.dF_o",
             comm_group,
             RESOLVED_SHARDING_FORMULAS["bwd_tp_all_gather_dF_o"],
-            [ffn_backward_dep_id],
+            [pre_layer_sync_node.id],
             degree=TP
         )
         tp_all_gather_dF_o_nodes.append(all_gather_dF_o)
@@ -907,7 +909,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
             f"mb{microbatch_id}.layer{layer_id}.bwd.tp_all_gather.ra_wgrad",
             comm_group,
             RESOLVED_SHARDING_FORMULAS["fwd_tp_all_gather_ra"],
-            [ffn_backward_dep_id],
+            [pre_layer_sync_node.id],
             degree=TP
         )
         tp_all_gather_ra_wgrad_nodes.append(all_gather_ra_wgrad)
@@ -924,7 +926,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
     comp_ffn_backward_node = make_comp_node(
         "MATMUL",
         f"mb{microbatch_id}.layer{layer_id}.bwd.ffn",
-        [tp_all_gather_ffn_backward_sync_node.id, post_fsdp_sync_node.id],
+        [tp_all_gather_ffn_backward_sync_node.id] + ffn_backward_deps,
         comp_ffn_backward
     )
 
@@ -974,9 +976,12 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
             MatMul("dS@Q",[M,H_q/tp,S/cp,S],[M,S/cp,H_q/tp,D_h],[S/cp],[M,S,H_k/tp,D_h],flops_override=ATTN_CORE_FLOPS),
         ]
     ]
-    attn_backward_dep_id = tp_reduce_scatter_ffn_sync_node.id
+    # dA_o is ready once the FFN backward's reduce-scatter is done, so its
+    # gather below doesn't wait for the attention recompute; the attention
+    # backward matmul waits for both.
+    attn_backward_deps = []
     if RECOMPUTE_ACTIVATIONS:
-        attn_backward_dep_id = single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "attn", tp_reduce_scatter_ffn_sync_node.id)
+        attn_backward_deps.append(single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "attn", tp_reduce_scatter_ffn_sync_node.id))
 
     # dA_o arrives sequence-sharded for the same reason dF_o does above;
     # dgrad ("dAo@WoA") and wgrad ("A@dAo") both need it gathered across TP
@@ -988,7 +993,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
             f"mb{microbatch_id}.layer{layer_id}.bwd.tp_all_gather.dA_o",
             comm_group,
             RESOLVED_SHARDING_FORMULAS["bwd_tp_all_gather_dA_o"],
-            [attn_backward_dep_id],
+            [tp_reduce_scatter_ffn_sync_node.id],
             degree=TP
         )
         tp_all_gather_dA_o_nodes.append(all_gather_dA_o)
@@ -1005,7 +1010,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
     comp_attn_backward_node = make_comp_node(
         "MATMUL",
         f"mb{microbatch_id}.layer{layer_id}.bwd.attn_score_output_projection",
-        [tp_all_gather_dA_o_sync_node.id],
+        [tp_all_gather_dA_o_sync_node.id] + attn_backward_deps,
         comp_attn_backward
     )
 
