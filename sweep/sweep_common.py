@@ -165,6 +165,11 @@ def memory_feasible_base_configs(
     return configs
 
 
+def inner_split_desc(inner_split: dict, axis_order) -> str:
+    """e.g. "cp2xtp4" -- which ranks share one inner domain (interposer or NVLink domain)."""
+    return "x".join(f"{a}{inner_split[a]}" for a in axis_order if inner_split[a] > 1)
+
+
 def exp_dir_name(config: dict) -> str:
     ao = "-".join(config["axis_order"]) if not isinstance(config["axis_order"], str) else config["axis_order"].replace(",", "-")
     npd = f"_npd{config['npus_per_domain']}" if "npus_per_domain" in config else ""

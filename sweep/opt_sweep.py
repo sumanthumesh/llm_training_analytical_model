@@ -26,6 +26,7 @@ import os
 import sys
 
 from sweep_common import (
+    inner_split_desc,
     memory_feasible_base_configs, generate_trace, simulate_and_report,
     flatten_config_for_result, run_sweep, write_results_csv, print_best,
     add_shard_args, add_fsdp_prefetch_arg, select_shard, results_csv_path, describe_run,
@@ -33,11 +34,6 @@ from sweep_common import (
 from network.gen_opt_topology import generate_opt_edgelist
 from tracegen.trace_generator import ring_bandwidth_ratios_from_formulas
 import coords
-
-def inner_split_desc(inner_split: dict, axis_order) -> str:
-    """e.g. "cp2xtp4" -- which ranks share one interposer."""
-    return "x".join(f"{a}{inner_split[a]}" for a in axis_order if inner_split[a] > 1)
-
 
 def expand_to_topology_configs(base_configs: list[dict], inner_dim_size: int) -> list[dict]:
     """One config per distinct way of filling an --inner-dim-size interposer.

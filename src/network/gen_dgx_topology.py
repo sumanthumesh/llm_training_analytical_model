@@ -14,6 +14,11 @@ in that run are the ones physically grouped together under one domain switch
 dp,cp,pp,tp, A=tp alone or A=pp*tp both work (pp is adjacent to tp); A=cp*tp
 does not, because pp sits between cp and tp in that order -- reorder to e.g.
 dp,pp,cp,tp instead if you want cp inside the domain with tp.
+
+A may also take part of the next axis out, as long as it splits that axis
+evenly (coords.inner_split_for_domain_size): e.g. dp,pp,cp,tp with tp8 cp4
+and A=64 puts 2 of dp's ranks in each domain. That axis's collectives then
+span both tiers.
 """
 
 from __future__ import annotations
@@ -38,10 +43,18 @@ def generate_dgx_edgelist(
     inner_switch_latency_ns: float = 0,
     outer_switch_latency_ns: float = 0,
 ) -> str:
-    #Raises a clear error if npus_per_domain isn't achievable under
-    #axis_order -- see this module's docstring and coords' own docstring for
-    #why only a trailing suffix of axis_order can validly form one domain.
-    inner_axes = coords.inner_axes_for_domain_size(npus_per_domain, sizes, axis_order)
+    #A domain is always the contiguous rank block [d*A, (d+1)*A). Under the
+    #mixed-radix numbering that block is a trailing run of whole axes, or a
+    #trailing run of whole axes plus a contiguous slice of the next axis out
+    #(e.g. tp8 x cp4 x 2 of dp's ranks). Whole-axis domains keep their
+    #original header; otherwise fall back to the partial split, which raises
+    #a clear error if A splits some axis unevenly.
+    try:
+        inner_axes = coords.inner_axes_for_domain_size(npus_per_domain, sizes, axis_order)
+        domain_desc = f"inner_axes={','.join(inner_axes)}"
+    except ValueError:
+        split = coords.inner_split_for_domain_size(npus_per_domain, sizes, axis_order)
+        domain_desc = "inner_split=" + "x".join(f"{a}{split[a]}" for a in axis_order if split[a] > 1)
 
     num_hosts = sizes["dp"] * sizes["cp"] * sizes["pp"] * sizes["tp"]
     num_domains = num_hosts // npus_per_domain
@@ -51,7 +64,7 @@ def generate_dgx_edgelist(
     num_links = num_hosts + (num_hosts if multi_domain else 0)
 
     lines = [
-        f"# {npus_per_domain} NPUs/domain x {num_domains} domain(s) -- axis_order={','.join(axis_order)}, inner_axes={','.join(inner_axes)}",
+        f"# {npus_per_domain} NPUs/domain x {num_domains} domain(s) -- axis_order={','.join(axis_order)}, {domain_desc}",
         f"Axis_order {','.join(axis_order)}",
         f"Hosts {num_hosts}",
         f"Switches {num_switches}",
@@ -77,8 +90,9 @@ def generate_dgx_edgelist(
     lines.append("")
 
     # host = domain*npus_per_domain + local_idx is only correct because
-    # inner_axes was just validated to be a genuine trailing suffix of
-    # axis_order: under that condition, the global rank numbering (see
+    # npus_per_domain was just validated to be a trailing suffix of axis_order
+    # (optionally plus an even slice of the next axis): under that condition,
+    # the global rank numbering (see
     # coords/__init__.py) already groups every domain's hosts into exactly
     # this kind of contiguous block, so no per-axis coordinate loop is
     # needed here at all -- this is the same loop as before --axis-order
@@ -99,7 +113,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Generate a 2-tier (inner domain x outer domain) htsim edgelist topology."
     )
-    parser.add_argument("-a", "--npus-per-domain", type=int, required=True, help="NPUs per inner domain (e.g. NVLink). Must match a trailing-suffix product of --axis-order (see module docstring).")
+    parser.add_argument("-a", "--npus-per-domain", type=int, required=True, help="NPUs per inner domain (e.g. NVLink). Must be a trailing-suffix product of --axis-order, optionally times an even slice of the next axis out (see module docstring).")
     parser.add_argument("--dp", type=int, required=True, help="Data-parallel degree.")
     parser.add_argument("--cp", type=int, required=True, help="Context-parallel degree.")
     parser.add_argument("--pp", type=int, required=True, help="Pipeline-parallel degree.")
