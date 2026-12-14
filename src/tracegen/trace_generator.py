@@ -485,7 +485,11 @@ def single_layer_forward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None,p
             f"mb{microbatch_id}.layer{layer_id}.fwd.tp_all_gather.x",
             comm_group,
             RESOLVED_SHARDING_FORMULAS["fwd_tp_all_gather_x"],
-            [post_fsdp_sync_node.id],
+            # Gathering activations needs no weights, so this waits only for
+            # the layer's turn, not for the FSDP weight gather -- the two
+            # (TP vs DP groups) can run at the same time; kvq_projections
+            # below waits for both.
+            [pre_layer_sync_node.id],
             degree=TP
         )
         tp_all_gather_x_nodes.append(all_gather_x)
@@ -508,7 +512,7 @@ def single_layer_forward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None,p
     comp_kvq_projection_node = make_comp_node(
         "MATMUL",
         f"mb{microbatch_id}.layer{layer_id}.fwd.kvq_projections",
-        [tp_all_gather_x_sync_node.id],
+        [tp_all_gather_x_sync_node.id, post_fsdp_sync_node.id],
         kvq_projections
     )
 
@@ -643,7 +647,7 @@ def single_layer_forward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None,p
 
     return [pre_layer_sync_node,post_layer_sync_node,gather_barrier_node]
 
-def single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, segment, dep_id):
+def single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, segment, dep_id, weights_dep_id=None):
     """Regenerates ONE of the two groups of forward tensors activation
     checkpointing dropped, as a fresh second occurrence of just the forward
     ops that produce it -- not a full copy of forward's compute, since
@@ -668,6 +672,10 @@ def single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, segment, 
     it must be ordered into that SAME single-NPU sequential chain rather
     than independently rooted in a way the simulator could treat as
     runnable concurrently with the rest of backward.
+
+    weights_dep_id, if given, is an extra dependency of the segment's first
+    matmul only (e.g. the backward FSDP weight gather): the segment's leading
+    TP all-gather moves activations, not weights, so it needn't wait for it.
 
     Returns the last node's id, for the caller to point its real backward
     matmul's dep at instead of depending on dep_id directly.
@@ -708,7 +716,7 @@ def single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, segment, 
         recompute_ffn_node = make_comp_node(
             "MATMUL",
             f"mb{microbatch_id}.layer{layer_id}.recomp.recompute_ffn",
-            [tp_all_gather_ra_sync_node.id],
+            [tp_all_gather_ra_sync_node.id] + ([weights_dep_id] if weights_dep_id is not None else []),
             recompute_ffn
         )
         return recompute_ffn_node.id
@@ -857,9 +865,14 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
             MatMul("dF2@W2",[M,S/cp,D_ff/tp],[D,D_ff/tp],[D_ff/tp],[M,S/cp,D]),
         ]
     ]
-    ffn_backward_dep_id = post_fsdp_sync_node.id
+    # The TP all-gathers below (and recompute's RA gather) move activations
+    # and gradients, not weights, so they only wait for this layer's turn
+    # (pre_layer_sync); the matmuls that use the weights wait for the FSDP
+    # gather (post_fsdp_sync) as well.
+    ffn_backward_dep_id = pre_layer_sync_node.id
     if RECOMPUTE_ACTIVATIONS:
-        ffn_backward_dep_id = single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "ffn", post_fsdp_sync_node.id)
+        ffn_backward_dep_id = single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "ffn", pre_layer_sync_node.id,
+                                                     weights_dep_id=post_fsdp_sync_node.id)
 
     # dF_o arrives sequence-sharded (RowParallelLinear's reduce-scatter in
     # the forward -- or, before this backward pass even starts, whatever
@@ -911,7 +924,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
     comp_ffn_backward_node = make_comp_node(
         "MATMUL",
         f"mb{microbatch_id}.layer{layer_id}.bwd.ffn",
-        [tp_all_gather_ffn_backward_sync_node.id],
+        [tp_all_gather_ffn_backward_sync_node.id, post_fsdp_sync_node.id],
         comp_ffn_backward
     )
 
