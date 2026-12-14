@@ -42,6 +42,7 @@ def generate_opt_edgelist(
     queue_bytes: int = 65536,
     switch_latency_ns: float = 0,
     tp: int | None = None,
+    ring_multiplier: int = 1,
 ) -> str:
     #Architecture description
     #There are N npus per interposer
@@ -56,6 +57,15 @@ def generate_opt_edgelist(
     assert len(ring_bandwidth_ratios) == 3, f"ring_bandwidth_ratios must be [dp_ratio, cp_ratio, pp_ratio], got {ring_bandwidth_ratios}"
     assert abs(sum(ring_bandwidth_ratios) - 1.0) < 1e-9, f"ring_bandwidth_ratios must sum to 1.0, got {ring_bandwidth_ratios}"
     dp_ratio, cp_ratio, pp_ratio = ring_bandwidth_ratios
+    #ring_multiplier: number of parallel outer links per ring hop, each at the
+    #axis's full outer_bandwidth_gbps * ratio. The interposer's link into that
+    #axis's outer switch is multiplied too -- otherwise that single link would
+    #still admit one collective at a time and the extra ring links could never
+    #be used concurrently. Parallel links are separate units in the analytical
+    #model: one collective uses at most one of them, another concurrent
+    #collective can use the next (see topology._add_directed_link).
+    if not isinstance(ring_multiplier, int) or ring_multiplier < 1:
+        raise ValueError(f"ring_multiplier must be an integer >= 1, got {ring_multiplier!r}")
 
     # The whole ring architecture assumes tp is the interposer-local axis --
     # unlike gen_dgx_topology.py, there's no flexibility here about which
@@ -192,9 +202,10 @@ def generate_opt_edgelist(
     #We will have one on-interposer switch per interposer and upto three outer-dim switches: one for DP,CP and PP
     num_switches = (1 + len(active_axes)) * num_domains
     #Each on-interposer switch connects to upto three outer-dim switches, one for each ring
-    inner_to_outer_links = len(active_axes) * num_domains
+    inner_to_outer_links = len(active_axes) * num_domains * ring_multiplier
     #Host to on-interposer (inner) links
     host_to_inner_links = num_hosts
+    ring_links *= ring_multiplier
     num_links = host_to_inner_links + inner_to_outer_links + ring_links
 
 
@@ -203,6 +214,8 @@ def generate_opt_edgelist(
     else:
         header = (f"# {npus_per_domain} NPUs/domain ({inner_desc}) x {num_domains} domain(s) "
                   f"(outer dp={dp}, cp={cp}, pp={pp}; full dp={full_sizes['dp']}, cp={full_sizes['cp']}, pp={full_sizes['pp']}, tp={tp})")
+    if ring_multiplier > 1:
+        header += f" ring_multiplier={ring_multiplier}"
     lines = [
         f"{header} -- optical topology, interposers ring-connected directly, no spine, axis_order={','.join(axis_order)}",
         f"Axis_order {','.join(axis_order)}",
@@ -246,10 +259,10 @@ def generate_opt_edgelist(
     for domain in range(num_domains):
         inner_switch = f"s{domain}"
         for axis in active_axes:
-            lines.append(
+            lines.extend([
                 f"link {inner_switch} {outer_switch(axis, domain)} direction bi "
                 f"speed_Gbps {outer_bandwidth_gbps * axis_ratio[axis]} latency_ns 0 axis_id 0"
-            )
+            ] * ring_multiplier)
     lines.append("")
 
     # Outer OCS to Outer OCS ring links: one ring per (other two axes')
@@ -262,10 +275,10 @@ def generate_opt_edgelist(
         for ring in axis_rings[axis]:
             # print(f"  Generating links for ring {ring}")
             for domain, next_domain in ring_link_pairs(axis, ring):
-                lines.append(
+                lines.extend([
                     f"link {outer_switch(axis, domain)} {outer_switch(axis, next_domain)} direction {ring_link_direction[axis]} "
                     f"speed_Gbps {outer_bandwidth_gbps*axis_ratio[axis]} latency_ns {outer_latency_ns} axis_id {axis_id[axis]}"
-                )
+                ] * ring_multiplier)
         lines.append("\n")
 
     return "\n".join(lines) + "\n"
@@ -294,6 +307,7 @@ def main():
     parser.add_argument("--outer-latency-ns", type=float, required=True, help="Latency of the OCS-to-OCS ring links.")
     parser.add_argument("--switch-latency-ns", type=float, default=0, help="Processing latency of each interposer's OCS (default: 0).")
     parser.add_argument("--queue-bytes", type=int, default=65536, help="Default queue size in bytes (default: 65536).")
+    parser.add_argument("--ring-multiplier", type=int, default=1, help="Parallel outer links per ring hop (and per interposer-to-ring port), each at the axis's full share of --outer-bandwidth-gbps, i.e. --outer-bandwidth-gbps describes ONE link. A collective uses one of them; concurrent collectives can use the others (default: 1).")
     parser.add_argument("--ring-ratios", type=float, nargs=3, default=[1/3, 1/3, 1/3], metavar=("DP_RATIO", "CP_RATIO", "PP_RATIO"), help="Ratios of outer bandwidth to allocate to the DP, CP, PP rings. Must sum to 1.0.")
     parser.add_argument("-o", "--output", type=str, default="topology.edgelist", help="Output edgelist path.")
     parser.add_argument("-v", "--visualize", action="store_true", help="Also render an .svg visualization next to --output (same path, .svg extension).")
@@ -315,6 +329,7 @@ def main():
         args.queue_bytes,
         args.switch_latency_ns,
         tp=args.tp,
+        ring_multiplier=args.ring_multiplier,
     )
     with open(args.output, "w") as f:
         f.write(edgelist)

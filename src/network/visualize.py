@@ -47,9 +47,23 @@ def _draw_edge(ax, p_a: tuple[float, float], p_b: tuple[float, float], name_a: s
     ring-of-2 case -- both directions are genuinely present either way),
     only one draws a single-headed arrow pointing that way, and neither
     (shouldn't happen for a real edge) falls back to a plain line.
+
+    Parallel links (an edge "multiplicity" above 1, see
+    topology._add_directed_link) are drawn once, labeled "x<k>" at the
+    midpoint.
     """
     fwd = graph.has_edge(name_a, name_b)
     rev = graph.has_edge(name_b, name_a)
+    multiplicity = max(
+        [graph.edges[u, v].get("multiplicity", 1) for u, v in ((name_a, name_b), (name_b, name_a)) if graph.has_edge(u, v)],
+        default=1,
+    )
+    if multiplicity > 1:
+        ax.text(
+            (p_a[0] + p_b[0]) / 2, (p_a[1] + p_b[1]) / 2, f"x{multiplicity}",
+            fontsize=6, color=color, ha="center", va="center", zorder=zorder + 3,
+            bbox=dict(boxstyle="round,pad=0.15", facecolor="white", edgecolor=color, linewidth=0.5),
+        )
     if not fwd and not rev:
         ax.plot([p_a[0], p_b[0]], [p_a[1], p_b[1]], color=color, linewidth=linewidth, linestyle=linestyle, zorder=zorder)
         return
