@@ -654,8 +654,8 @@ def single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, segment, 
     backward doesn't need everything forward produced:
 
     segment="ffn": regenerates F1/F2 (comp_ffn's X@W_1, X@W_2 matmuls) --
-    what comp_ffn_backward reads. Excludes the down-projection (X@W_oF ->
-    F_o); comp_ffn_backward never reads F_o.
+    what comp_ffn_dgrad reads. Excludes the down-projection (X@W_oF ->
+    F_o); the FFN backward never reads F_o.
 
     segment="attn": regenerates K/V/Q/K_hat/V_hat/S/A (kvq_projection, a
     REAL cp_all_gather -- regenerating K_hat/V_hat means re-doing the actual
@@ -846,34 +846,41 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
         ([node.id for node in bwd_fsdp_all_gather_nodes] + [pre_layer_sync_node.id]) if bwd_fsdp_all_gather_nodes else [pre_layer_sync_node.id]
     )
 
-    # dF_o (=dLoss) is the layer's backward input. Stage 1 (dF, dW_oF) both
-    # depend only on dF_o -- parallel. The elementwise dF_1=dF*F_2, dF_2=dF*F_1
-    # (not matmuls, not modeled) gate stage 2: dW_1/dW_2 (weight grads) and the
-    # two dRA_partial terms all depend only on dF_1/dF_2, which are both ready
-    # at the same time -- so all four are parallel too, even though dW_1/dW_2
-    # don't feed anything downstream (they're GradSync outputs) while the
-    # dRA_partial terms do (their sum, also unmodeled, feeds tp_reduce_scatter.ffn).
-    comp_ffn_backward = [
+    # dF_o (=dLoss) is the layer's backward input. The FFN backward is split
+    # into a dgrad node and a wgrad node, in Megatron's order:
+    # - dgrad, stage 1: the down-projection (RowParallelLinear, whose input
+    #   isn't gathered) computes its dgrad dF and its wgrad dW_oF back to
+    #   back, both from dF_o alone. The elementwise dF_1=dF*F_2, dF_2=dF*F_1
+    #   (not matmuls, not modeled) gate stage 2: the two dRA_partial terms,
+    #   whose sum (unmodeled) feeds tp_reduce_scatter.ffn.
+    # - wgrad: dW_1/dW_2 of the up-projections (ColumnParallelLinear). They
+    #   need RA gathered across TP and feed only the end-of-step gradient
+    #   sync, so they run after dgrad while tp_reduce_scatter.ffn is in
+    #   flight -- ColumnParallelLinear's backward launches its dgrad
+    #   reduce-scatter before computing wgrad.
+    comp_ffn_dgrad = [
         [
             MatMul("dFo@WoF",[M,S/cp,D],[D_ff/tp,D],[D],[M,S/cp,D_ff/tp]),
             MatMul("F@dFo",[M,S/cp,D_ff/tp],[M,S/cp,D],[M,S/cp],[D_ff/tp,D]),
         ],
         [
-            MatMul("RA@dF1",[M,S/cp,D],[M,S/cp,D_ff/tp],[M,S/cp],[D,D_ff/tp]),
-            MatMul("RA@dF2",[M,S/cp,D],[M,S/cp,D_ff/tp],[M,S/cp],[D,D_ff/tp]),
             MatMul("dF1@W1",[M,S/cp,D_ff/tp],[D,D_ff/tp],[D_ff/tp],[M,S/cp,D]),
             MatMul("dF2@W2",[M,S/cp,D_ff/tp],[D,D_ff/tp],[D_ff/tp],[M,S/cp,D]),
         ]
     ]
+    comp_ffn_wgrad = [[
+        MatMul("RA@dF1",[M,S/cp,D],[M,S/cp,D_ff/tp],[M,S/cp],[D,D_ff/tp]),
+        MatMul("RA@dF2",[M,S/cp,D],[M,S/cp,D_ff/tp],[M,S/cp],[D,D_ff/tp]),
+    ]]
     # The TP all-gathers below (and recompute's RA gather) move activations
     # and gradients, not weights, and need nothing recompute produces (dF_o
     # is the incoming gradient; RA was kept, only F1/F2 are regenerated), so
-    # they only wait for this layer's turn (pre_layer_sync). The backward
-    # matmul waits for them, for the FSDP weight gather (post_fsdp_sync) and,
-    # with recompute, for the regenerated F1/F2.
-    ffn_backward_deps = [post_fsdp_sync_node.id]
+    # they only wait for this layer's turn (pre_layer_sync). The dgrad matmul
+    # waits for the dF_o gather, for the FSDP weight gather (post_fsdp_sync)
+    # and, with recompute, for the regenerated F1/F2.
+    ffn_dgrad_deps = [post_fsdp_sync_node.id]
     if RECOMPUTE_ACTIVATIONS:
-        ffn_backward_deps.append(single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "ffn", pre_layer_sync_node.id,
+        ffn_dgrad_deps.append(single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "ffn", pre_layer_sync_node.id,
                                                         weights_dep_id=post_fsdp_sync_node.id))
 
     # dF_o arrives sequence-sharded (RowParallelLinear's reduce-scatter in
@@ -896,7 +903,7 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
         )
         tp_all_gather_dF_o_nodes.append(all_gather_dF_o)
 
-    # comp_ffn_backward's wgrad matmuls ("RA@dF1"/"RA@dF2") separately need
+    # comp_ffn_wgrad's matmuls ("RA@dF1"/"RA@dF2") separately need
     # RA gathered too -- this is a second, independent fresh gather (not a
     # reuse of single_layer_recompute's own RA gather, if that ran: this one
     # happens later, at a different point in the dependency chain, and the
@@ -914,20 +921,37 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
         )
         tp_all_gather_ra_wgrad_nodes.append(all_gather_ra_wgrad)
 
-    tp_all_gather_ffn_backward_sync_node = Node(
+    tp_all_gather_dF_o_sync_node = Node(
         "SYNC",
         "BARRIER",
-        f"mb{microbatch_id}.layer{layer_id}.bwd.post_tp_all_gather.ffn",
+        f"mb{microbatch_id}.layer{layer_id}.bwd.post_tp_all_gather.dF_o",
         [],
         0,
-        [node.id for node in tp_all_gather_dF_o_nodes + tp_all_gather_ra_wgrad_nodes]
+        [node.id for node in tp_all_gather_dF_o_nodes]
+    )
+    tp_all_gather_ra_wgrad_sync_node = Node(
+        "SYNC",
+        "BARRIER",
+        f"mb{microbatch_id}.layer{layer_id}.bwd.post_tp_all_gather.ra_wgrad",
+        [],
+        0,
+        [node.id for node in tp_all_gather_ra_wgrad_nodes]
     )
 
-    comp_ffn_backward_node = make_comp_node(
+    comp_ffn_dgrad_node = make_comp_node(
         "MATMUL",
-        f"mb{microbatch_id}.layer{layer_id}.bwd.ffn",
-        [tp_all_gather_ffn_backward_sync_node.id] + ffn_backward_deps,
-        comp_ffn_backward
+        f"mb{microbatch_id}.layer{layer_id}.bwd.ffn_dgrad",
+        [tp_all_gather_dF_o_sync_node.id] + ffn_dgrad_deps,
+        comp_ffn_dgrad
+    )
+    # Runs right after dgrad on the same NPU. The simulator has no per-NPU
+    # compute queue, so the edge to comp_ffn_dgrad_node is what keeps the
+    # two from overlapping.
+    comp_ffn_wgrad_node = make_comp_node(
+        "MATMUL",
+        f"mb{microbatch_id}.layer{layer_id}.bwd.ffn_wgrad",
+        [comp_ffn_dgrad_node.id, tp_all_gather_ra_wgrad_sync_node.id],
+        comp_ffn_wgrad
     )
 
     # dRA_FFN's TP combine is "Partial -> Shard(0)" under SP -- a
@@ -942,7 +966,9 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
             f"mb{microbatch_id}.layer{layer_id}.bwd.tp_reduce_scatter.ffn",
             comm_group,
             RESOLVED_SHARDING_FORMULAS["bwd_tp_reduce_scatter_ffn"],
-            [comp_ffn_backward_node.id],
+            # dgrad only, not wgrad. Megatron's ColumnParallelLinear backward
+            # also waits for its input (RA) gather before launching this.
+            [comp_ffn_dgrad_node.id, tp_all_gather_ra_wgrad_sync_node.id],
             degree=TP
         )
         tp_reduce_scatter_ffn_nodes.append(reduce_scatter_ffn)
@@ -962,6 +988,10 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
     # dW_oA doesn't feed either, it's a GradSync output. Stage 3 (dQ, dK_hat)
     # both depend only on dS (from stage 2) -- parallel; dV_hat doesn't feed
     # either, it heads straight to cp_reduce_scatter.kv.
+    # dW_oA ("A@dAo") is a weight gradient but stays here rather than in a
+    # separate wgrad node: the output projection is a RowParallelLinear (no
+    # input gather), and Megatron computes its wgrad right after its dgrad,
+    # before the core attention backward.
     comp_attn_backward = [
         [
             MatMul("dAo@WoA",[M,S/cp,D],[H_q/tp,D_h,D],[D],[M,S/cp,H_q/tp,D_h]),
@@ -977,11 +1007,23 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
         ]
     ]
     # dA_o is ready once the FFN backward's reduce-scatter is done, so its
-    # gather below doesn't wait for the attention recompute; the attention
-    # backward matmul waits for both.
-    attn_backward_deps = []
+    # gather below waits for nothing else. The attention backward matmul
+    # waits for that gather, for the FFN wgrad matmul (same NPU, so its
+    # compute must come after), and, with recompute, for the attention
+    # recompute. The recompute starts where Megatron's attention backward
+    # does: after the FFN reduce-scatter has been waited on and the FFN wgrad
+    # is done.
+    attn_backward_deps = [comp_ffn_wgrad_node.id]
     if RECOMPUTE_ACTIVATIONS:
-        attn_backward_deps.append(single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "attn", tp_reduce_scatter_ffn_sync_node.id))
+        ffn_backward_done_node = Node(
+            "SYNC",
+            "BARRIER",
+            f"mb{microbatch_id}.layer{layer_id}.bwd.post_ffn_backward",
+            [],
+            0,
+            [tp_reduce_scatter_ffn_sync_node.id, comp_ffn_wgrad_node.id]
+        )
+        attn_backward_deps.append(single_layer_recompute(layer_id, microbatch_id, pipeline_stage_id, "attn", ffn_backward_done_node.id))
 
     # dA_o arrives sequence-sharded for the same reason dF_o does above;
     # dgrad ("dAo@WoA") and wgrad ("A@dAo") both need it gathered across TP
@@ -1038,13 +1080,15 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
 
     # dK, dV (post cp_reduce_scatter) and dQ (transitively ready too, via
     # comp_attn_backward as an ancestor of cp_reduce_scatter_sync_node) are
-    # all available here, so every matmul below -- the three weight grads and
-    # the three dX_partial terms -- depends only on them plus pre-existing
-    # X/weights. All six are independent of each other -- one parallel group.
-    # comp_kvq_backward's wgrad matmuls ("X@dK"/"X@dV"/"X@dQ") need X
-    # gathered too -- an independent fresh gather, same reasoning as
-    # comp_ffn_backward's RA gather above (a later point in the chain than
-    # single_layer_recompute's own X gather, if that ran).
+    # all available here. The QKV projection backward (ColumnParallelLinear)
+    # is split like the FFN's up-projections, in Megatron's order: launch the
+    # X gather, compute dgrad (the three dX_partial terms) meanwhile, wait for
+    # the gather, launch the dX reduce-scatter, then compute wgrad (the three
+    # weight grads) while that reduce-scatter is in flight.
+    # comp_kvq_wgrad's matmuls ("X@dK"/"X@dV"/"X@dQ") need X gathered -- an
+    # independent fresh gather, same reasoning as comp_ffn_wgrad's RA gather
+    # above (a later point in the chain than single_layer_recompute's own X
+    # gather, if that ran).
     tp_all_gather_x_wgrad_nodes = []
     for comm_group in tp_comm_groups[:min(MAX_COMM_GROUPS_PER_COMM, len(tp_comm_groups))]:
         all_gather_x_wgrad = make_comm_node(
@@ -1066,19 +1110,28 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
         [node.id for node in tp_all_gather_x_wgrad_nodes]
     )
 
-    comp_kvq_backward = [[
-        MatMul("X@dK",[M,S/cp,D],[M,S/cp,H_k/tp,D_h],[M,S/cp],[D,H_k/tp,D_h]),
-        MatMul("X@dV",[M,S/cp,D],[M,S/cp,H_k/tp,D_h],[M,S/cp],[D,H_k/tp,D_h]),
-        MatMul("X@dQ",[M,S/cp,D],[M,S/cp,H_q/tp,D_h],[M,S/cp],[D,H_q/tp,D_h]),
+    comp_kvq_dgrad = [[
         MatMul("dK@Wk",[M,S/cp,H_k/tp,D_h],[D,H_k/tp,D_h],[H_k/tp,D_h],[M,S/cp,D]),
         MatMul("dV@Wv",[M,S/cp,H_k/tp,D_h],[D,H_k/tp,D_h],[H_k/tp,D_h],[M,S/cp,D]),
         MatMul("dQ@Wq",[M,S/cp,H_q/tp,D_h],[D,H_q/tp,D_h],[H_q/tp,D_h],[M,S/cp,D]),
     ]]
-    comp_kvq_backward_node = make_comp_node(
+    comp_kvq_wgrad = [[
+        MatMul("X@dK",[M,S/cp,D],[M,S/cp,H_k/tp,D_h],[M,S/cp],[D,H_k/tp,D_h]),
+        MatMul("X@dV",[M,S/cp,D],[M,S/cp,H_k/tp,D_h],[M,S/cp],[D,H_k/tp,D_h]),
+        MatMul("X@dQ",[M,S/cp,D],[M,S/cp,H_q/tp,D_h],[M,S/cp],[D,H_q/tp,D_h]),
+    ]]
+    comp_kvq_dgrad_node = make_comp_node(
         "MATMUL",
-        f"mb{microbatch_id}.layer{layer_id}.bwd.kvq_projections",
-        [tp_all_gather_x_wgrad_sync_node.id],
-        comp_kvq_backward
+        f"mb{microbatch_id}.layer{layer_id}.bwd.kvq_dgrad",
+        [cp_reduce_scatter_sync_node.id],
+        comp_kvq_dgrad
+    )
+    # After dgrad on the same NPU (see comp_ffn_wgrad_node).
+    comp_kvq_wgrad_node = make_comp_node(
+        "MATMUL",
+        f"mb{microbatch_id}.layer{layer_id}.bwd.kvq_wgrad",
+        [comp_kvq_dgrad_node.id, tp_all_gather_x_wgrad_sync_node.id],
+        comp_kvq_wgrad
     )
 
     # dX_attn's TP combine is "Partial -> Shard(0)" under SP, mirroring the
@@ -1091,7 +1144,8 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
             f"mb{microbatch_id}.layer{layer_id}.bwd.tp_reduce_scatter.attn",
             comm_group,
             RESOLVED_SHARDING_FORMULAS["bwd_tp_reduce_scatter_attn"],
-            [comp_kvq_backward_node.id],
+            # dgrad only, not wgrad; plus the X gather, as for the FFN.
+            [comp_kvq_dgrad_node.id, tp_all_gather_x_wgrad_sync_node.id],
             degree=TP
         )
         tp_reduce_scatter_attn_nodes.append(reduce_scatter_attn)
@@ -1120,7 +1174,10 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
                 f"mb{microbatch_id}.layer{layer_id}.bwd.grad_dp_reduce_scatter",
                 comm_group,
                 RESOLVED_SHARDING_FORMULAS["bwd_fsdp_reduce_scatter"],
-                [tp_reduce_scatter_attn_sync_node.id],
+                # All of this layer's weight gradients are done once the
+                # last wgrad matmul is (the earlier ones precede it in the
+                # compute chain); the dX reduce-scatter isn't needed.
+                [comp_kvq_wgrad_node.id],
                 degree=DP
             )
             grad_dp_reduce_scatter_nodes.append(grad_reduce_scatter)
@@ -1157,13 +1214,16 @@ def single_layer_backward_pass(layer_id,microbatch_id,prefetch_dep_node_id=None)
     # count toward the simulated finish time (simulate() schedules every
     # node in the graph and runs until all of them complete) -- this just
     # stops them from gating anything downstream.
+    # The layer is done when both its dX reduce-scatter and its last wgrad
+    # matmul are; waiting on the wgrad keeps the next layer's compute from
+    # overlapping it on the same NPU.
     post_layer_sync_node = Node(
         "SYNC",
         "POST_LAYER",
         f"mb{microbatch_id}.layer{layer_id}.bwd.post_layer_sync",
         [],
         0,
-        [tp_reduce_scatter_attn_sync_node.id]
+        [tp_reduce_scatter_attn_sync_node.id, comp_kvq_wgrad_node.id]
     )
 
     return [pre_layer_sync_node,post_layer_sync_node]
@@ -1685,8 +1745,8 @@ def collectives_from_formulas() -> Counter:
     #bwd dA_o-gather, bwd dF_o-gather} are each the gather-in dual of one of
     #the 4 reduce-scatters above (same combined bytes as that single
     #collective's old 2*(tp-1)/tp all-reduce) -- but single_layer_backward_pass
-    #also re-gathers X and RA a second time each, for comp_kvq_backward's and
-    #comp_ffn_backward's own wgrad matmuls, since the Node graph (like real
+    #also re-gathers X and RA a second time each, for comp_kvq_wgrad's and
+    #comp_ffn_wgrad's matmuls, since the Node graph (like real
     #SP: see AsyncAllGatherLinear's own docstring on why forward doesn't keep
     #the gathered activation resident for wgrad) doesn't hold either gather's
     #result resident across that gap -- 6 total, not 4, genuinely more bytes
