@@ -94,6 +94,7 @@ def run_opt_config(config: dict, exp_dir: str, *, trace_kwargs: dict, topo_kwarg
         topo_kwargs["inner_bandwidth_gbps"], topo_kwargs["inner_latency_ns"],
         topo_kwargs["outer_bandwidth_gbps"], topo_kwargs["outer_latency_ns"],
         [dp_ratio, cp_ratio, pp_ratio], tp=config["tp"],
+        ring_multiplier=topo_kwargs["ring_multiplier"],
     )
     edgelist_path = os.path.join(exp_dir, "topology.edgelist")
     with open(edgelist_path, "w") as f:
@@ -109,6 +110,7 @@ def run_opt_config(config: dict, exp_dir: str, *, trace_kwargs: dict, topo_kwarg
             # Same field names ring_sweep.py writes, so results from both line up.
             "dp_ratio": dp_ratio, "cp_ratio": cp_ratio, "pp_ratio": pp_ratio, "ratio_source": "formula_sqrt",
             "inner_domain": inner_split_desc(inner_split, config["axis_order"]),
+            "ring_multiplier": topo_kwargs["ring_multiplier"],
             "exp_dir": exp_dir,
         },
         axis_gaps=axis_gaps,
@@ -138,6 +140,7 @@ if __name__ == "__main__":
     parser.add_argument("--inner-latency-ns", type=float, default=1000.0)
     parser.add_argument("--outer-bandwidth-gbps", type=float, default=400.0, help="Interposer-to-interposer ring bandwidth budget (default: IB NDR class).")
     parser.add_argument("--outer-latency-ns", type=float, default=1000.0)
+    parser.add_argument("--ring-multiplier", type=int, default=1, help="Parallel outer links per ring hop (and per interposer-to-ring port), passed to generate_opt_edgelist. Each link gets the ring's full share of --outer-bandwidth-gbps, so --outer-bandwidth-gbps describes ONE link. A collective uses one of them; concurrent collectives can use the others (default: 1).")
     parser.add_argument("--peak-perf-tflops", type=float, default=2250.0, help="Default: B200 BF16 dense.")
     parser.add_argument("--local-mem-bw-gbyteps", type=float, default=8000.0, help="Local memory (HBM) bandwidth in GB/s (gigaBYTES/sec, not gigabits). Default: B200 HBM3e.")
     parser.add_argument("--fixed-overhead-ns", type=float, default=0.0)
@@ -150,6 +153,8 @@ if __name__ == "__main__":
     if not args.dry_run and args.output_dir is None:
         parser.error("--output-dir is required unless --dry-run is given.")
     max_tp = args.max_tp if args.max_tp is not None else args.inner_dim_size
+    if args.ring_multiplier < 1:
+        parser.error(f"--ring-multiplier must be >= 1, got {args.ring_multiplier}.")
     if max_tp > args.inner_dim_size:
         parser.error(f"--max-tp {max_tp} can't exceed --inner-dim-size {args.inner_dim_size}: tp must fit inside one interposer.")
 
@@ -181,6 +186,7 @@ if __name__ == "__main__":
         inner_dim_size=args.inner_dim_size,
         inner_bandwidth_gbps=args.inner_bandwidth_gbps, inner_latency_ns=args.inner_latency_ns,
         outer_bandwidth_gbps=args.outer_bandwidth_gbps, outer_latency_ns=args.outer_latency_ns,
+        ring_multiplier=args.ring_multiplier,
         peak_perf_tflops=args.peak_perf_tflops, local_mem_bw_gbyteps=args.local_mem_bw_gbyteps,
         fixed_overhead_ns=args.fixed_overhead_ns,
     )
